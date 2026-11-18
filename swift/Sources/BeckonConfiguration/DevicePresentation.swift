@@ -102,7 +102,7 @@ public struct BindingLegendRow: Equatable, Identifiable, Sendable {
 extension ActionDefinition {
     public var legend: String {
         switch self {
-        case .chord(let keys, let mode, let ms):
+        case .chord(let keys, let mode, let ms, _):
             return "\(keys.joined(separator: " + ")) · \(mode)\(ms.map { " · configured \($0) ms" } ?? "")"
         case .tapHoldChords(let tap, let hold, let ms):
             return "Tap release: \(tap.joined(separator: " + ")) · Hold ≥ \(ms) ms: \(hold.joined(separator: " + ")) once · No tap on held release"

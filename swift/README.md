@@ -5,6 +5,22 @@ Launch is disconnected. Connecting is an explicit user action. Devices,
 Configuration and the accessible menu-bar summary share one model. The client never
 opens HID, executes source commands, writes TOML, or focuses an agent.
 
+## Sustained-hold grace compatibility
+
+`ActionDefinition.chord` preserves optional `hold_grace_ms` as `UInt64`: 51–250
+inclusive, hold mode only. Missing or JSON null means absent and is omitted on
+encoding; `tap_ms` retains Rust's explicit null representation. Decode and encode
+reject invalid grace values, and `tap-hold-chords` rejects the field even when null.
+This is model compatibility only; configuring the structural TOML setting requires
+a daemon restart and is not exposed as an appearance mutation.
+
+The new `holdGraceMilliseconds` associated argument defaults to nil, so existing
+three-argument construction and the `keys`, `mode`, and `tap_ms` accessors still work.
+External `.chord` pattern matches must accept the fourth associated value.
+`HoldGraceTests` covers Rust-shaped action fixtures, boundaries, null/absence,
+invalid wire/programmatic values, and full configuration round trips. These fixtures
+are transcribed from the reviewed Rust contract, not newly generated producer output.
+
 ## Build and isolated checks
 
 From the repository root:

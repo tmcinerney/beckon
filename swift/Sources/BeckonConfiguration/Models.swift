@@ -40,19 +40,29 @@ public struct Control: Codable, Equatable, Sendable {
     public var effects: String?
 }
 public enum ActionDefinition: Codable, Equatable, Sendable {
-    case chord(keys: [String], mode: String, tapMilliseconds: UInt64?)
+    case chord(keys: [String], mode: String, tapMilliseconds: UInt64?, holdGraceMilliseconds: UInt64? = nil)
     case tapHoldChords(tapKeys: [String], holdKeys: [String], holdMilliseconds: UInt64)
     case unknown(kind: String, fields: [String: JSONValue])
 
-    private enum Key: String, CodingKey { case kind, keys, mode, tap_ms, tap_keys, hold_keys, hold_ms }
+    private enum Key: String, CodingKey { case kind, keys, mode, tap_ms, tap_keys, hold_keys, hold_ms, hold_grace_ms }
+    private static func validateGrace(_ grace: UInt64?, mode: String) throws {
+        guard let grace else { return }
+        guard mode == "hold", (51...250).contains(grace) else {
+            throw ClientError.invalid("hold_grace_ms requires hold mode and a value between 51 and 250.")
+        }
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Key.self)
         let kind = try c.decode(String.self, forKey: .kind)
         switch kind {
         case "chord":
-            self = .chord(keys: try c.decode([String].self, forKey: .keys), mode: try c.decode(String.self, forKey: .mode),
-                          tapMilliseconds: try c.decodeIfPresent(UInt64.self, forKey: .tap_ms))
+            let mode = try c.decode(String.self, forKey: .mode)
+            let grace = try c.decodeIfPresent(UInt64.self, forKey: .hold_grace_ms)
+            try Self.validateGrace(grace, mode: mode)
+            self = .chord(keys: try c.decode([String].self, forKey: .keys), mode: mode,
+                          tapMilliseconds: try c.decodeIfPresent(UInt64.self, forKey: .tap_ms), holdGraceMilliseconds: grace)
         case "tap-hold-chords":
+            guard !c.contains(.hold_grace_ms) else { throw ClientError.invalid("hold_grace_ms is not supported by tap-hold-chords.") }
             let ms = try c.decode(UInt64.self, forKey: .hold_ms)
             let tap = try c.decode([String].self, forKey: .tap_keys)
             let hold = try c.decode([String].self, forKey: .hold_keys)
@@ -69,8 +79,11 @@ public enum ActionDefinition: Codable, Equatable, Sendable {
         var c = encoder.container(keyedBy: Key.self)
         try c.encode(kind, forKey: .kind)
         switch self {
-        case .chord(let keys, let mode, let ms):
-            try c.encode(keys, forKey: .keys); try c.encode(mode, forKey: .mode); try c.encodeIfPresent(ms, forKey: .tap_ms)
+        case .chord(let keys, let mode, let ms, let grace):
+            try Self.validateGrace(grace, mode: mode)
+            try c.encode(keys, forKey: .keys); try c.encode(mode, forKey: .mode); try c.encode(ms, forKey: .tap_ms)
+            // AIDEV-NOTE: Rust omits absent grace (including decoded null), but retains tap_ms:null.
+            try c.encodeIfPresent(grace, forKey: .hold_grace_ms)
         case .tapHoldChords(let tap, let hold, let ms):
             try c.encode(tap, forKey: .tap_keys); try c.encode(hold, forKey: .hold_keys); try c.encode(ms, forKey: .hold_ms)
         case .unknown: break
@@ -79,9 +92,10 @@ public enum ActionDefinition: Codable, Equatable, Sendable {
     public var kind: String {
         switch self { case .chord: return "chord"; case .tapHoldChords: return "tap-hold-chords"; case .unknown(let kind, _): return kind }
     }
-    public var keys: [String] { if case .chord(let keys, _, _) = self { return keys }; return [] }
-    public var mode: String { if case .chord(_, let mode, _) = self { return mode }; return "" }
-    public var tap_ms: UInt64? { if case .chord(_, _, let ms) = self { return ms }; return nil }
+    public var keys: [String] { if case .chord(let keys, _, _, _) = self { return keys }; return [] }
+    public var mode: String { if case .chord(_, let mode, _, _) = self { return mode }; return "" }
+    public var tap_ms: UInt64? { if case .chord(_, _, let ms, _) = self { return ms }; return nil }
+    public var hold_grace_ms: UInt64? { if case .chord(_, _, _, let grace) = self { return grace }; return nil }
 }
 public struct TimedFeedback: Codable, Equatable, Sendable {
     public var treatment: Treatment
