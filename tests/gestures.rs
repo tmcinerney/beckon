@@ -347,6 +347,7 @@ fn cancelling_two_chord_input_does_not_delay_joined_microphone_release() {
             keys: vec!["ctrl".into(), "opt".into(), "d".into()],
             mode: Mode::Hold,
             tap_ms: None,
+            hold_grace_ms: None,
         },
     );
     config.definition.keys.insert(

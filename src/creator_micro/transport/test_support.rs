@@ -83,6 +83,8 @@ impl FakeClock {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Gate {
     Open,
+    /// actor_read returns Pending once the queued reports are consumed.
+    Read,
     Write,
     Close,
 }
@@ -148,6 +150,7 @@ impl CreatorDriver {
         match gate {
             Gate::Open => self.io.open_pending.set(blocked),
             Gate::Write => self.io.write_pending.set(blocked),
+            Gate::Read => self.io.read_pending.set(blocked),
             Gate::Close => self.io.close_pending.set(blocked),
         }
     }
@@ -186,6 +189,13 @@ impl CreatorDriver {
     }
     pub(crate) fn stop(&self) {
         self.actor.endpoint.stop();
+    }
+    pub(crate) fn set_read_step(&self, step: Duration) {
+        self.io.read_step.set(step);
+    }
+    /// Read-only probe of the owner's persistent hard-fault generation.
+    pub(crate) fn hard_generation(&self) -> u64 {
+        self.actor.endpoint.shared.lock().unwrap().hard_generation
     }
     pub(crate) fn snapshot(&self) -> OwnerSnapshot {
         OwnerSnapshot {

@@ -139,6 +139,26 @@ fn runtime_input_regression_normal_refresh_other_separated_cadences() {
     }
 }
 
+/// Default template with `hold_grace_ms` set on the mic `dictate` action (explicit opt-in;
+/// the template itself stays default-off).
+fn grace_config(ms: Option<u64>) -> DeviceConfig {
+    let mut config = device_config();
+    if let Some(Action::Chord { hold_grace_ms, .. }) = config.definition.actions.get_mut("dictate")
+    {
+        *hold_grace_ms = ms;
+    } else {
+        panic!("template mic action is a Chord");
+    }
+    let bindings: Vec<String> = config
+        .definition
+        .keys
+        .values()
+        .filter_map(|key| key.binding.clone())
+        .collect();
+    config.validate(&bindings).unwrap();
+    config
+}
+
 fn rex_input_rig(start: Instant) -> Rig {
     rex_input_rig_with_config(start, device_config())
 }
@@ -1462,5 +1482,552 @@ fn ordinary_review_new_epoch_liveness_never_renews_old_epoch_cache() {
         activations, 1,
         "fresh press after release navigates in the new epoch"
     );
+    stop_owner(&mut rig);
+}
+
+// AIDEV-NOTE: sustained-mic-cutoff diagnosis RED (test-only, no fix). User symptom: holding
+// the ordinary Hold mic, VoiceInk turns off AND the red held feedback goes out while the
+// button is still physically held. Live PID39470 showed input_failed (Actor EmptyReadGap ->
+// Lost) every ~2-10s. This drives the real Actor/frontend/controller with the key held across
+// a scheduling stall and asserts no chord-up and continuous red until the physical release.
+// A 40ms stall is the control (inside the 50ms policy). Expected RED today = the unchanged
+// 50ms loss policy (Q4), pinned for a reviewed design decision; NOT a fix.
+#[test]
+fn sustained_mic_hold_survives_representative_scheduling_stalls_until_physical_release() {
+    let mic: crate::device::Address = "creator-micro:rex/16".to_string().try_into().unwrap();
+    let mut outcomes = vec![];
+    for (case, stall_ms, main_runs_during_stall) in [
+        ("control stall 40ms", 40u64, false),
+        ("process-wide stall 60ms", 60, false),
+        ("process-wide stall 80ms", 80, false),
+        ("owner-only stall 60ms", 60, true),
+    ] {
+        let start = Instant::now();
+        let mut rig = rex_input_rig_with_config(start, grace_config(Some(250)));
+        rig.start();
+        for tick in 0..=200 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        rig.owner.push_key(16, true);
+        rig.owner.push_key(17, true);
+        for tick in 201..=400 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        assert_eq!(rig.downs(), 1, "{case}: precondition mic down posted once");
+        assert!(
+            rig.engine.treatments().contains_key(&mic),
+            "{case}: precondition red while held"
+        );
+        let stall_end = 400 + stall_ms;
+        if main_runs_during_stall {
+            for tick in 401..=stall_end {
+                rig.clock.set(start + ms(tick));
+                if tick.is_multiple_of(5) {
+                    rig.main();
+                }
+            }
+        } else {
+            rig.clock.set(start + ms(stall_end));
+        }
+        let mut red_lost_at = None;
+        for tick in stall_end + 1..=stall_end + 1500 {
+            separated_tick(&mut rig, start, tick, 5);
+            if red_lost_at.is_none() && !rig.engine.treatments().contains_key(&mic) {
+                red_lost_at = Some(tick);
+            }
+        }
+        let while_held = rig
+            .calls
+            .borrow()
+            .iter()
+            .map(|(_, d)| *d)
+            .collect::<Vec<_>>();
+        let failure = rig.displays.diagnostics()["creator-micro"]
+            .last_failure
+            .clone();
+        rig.owner.push_key(16, false);
+        rig.owner.push_key(17, false);
+        for tick in stall_end + 1501..=stall_end + 1560 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        let after = rig
+            .calls
+            .borrow()
+            .iter()
+            .map(|(_, d)| *d)
+            .collect::<Vec<_>>();
+        outcomes.push((
+            case,
+            while_held,
+            red_lost_at.map(|t| t - stall_end),
+            after,
+            failure.map(|f| f.code),
+        ));
+        stop_owner(&mut rig);
+    }
+    for o in &outcomes {
+        println!(
+            "[sustained-mic] {}: posts while still held={:?} red_lost_ms_after_stall={:?} after release={:?} last_failure={:?}",
+            o.0, o.1, o.2, o.3, o.4
+        );
+    }
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, held, red_lost, after, _)| held == &[true]
+                && red_lost.is_none()
+                && after == &[true, false]),
+        "held mic must keep red and post no chord-up before the physical release: {outcomes:?}"
+    );
+}
+
+/// Hold the default mic, run `stalls` (start_ms, len_ms, main_runs) with normal 1ms owner /
+/// 5ms main cadence between them, optionally physically release before a stall; returns
+/// (posts while held, red ever lost while held, posts after final release).
+fn sustained_mic_run(
+    stalls: &[(u64, u64, bool)],
+    release_before_stall: Option<usize>,
+    end_ms: u64,
+) -> (Vec<bool>, bool, Vec<bool>) {
+    sustained_mic_run_with(Some(250), stalls, release_before_stall, end_ms)
+}
+fn sustained_mic_run_with(
+    grace: Option<u64>,
+    stalls: &[(u64, u64, bool)],
+    release_before_stall: Option<usize>,
+    end_ms: u64,
+) -> (Vec<bool>, bool, Vec<bool>) {
+    let mic: crate::device::Address = "creator-micro:rex/16".to_string().try_into().unwrap();
+    let start = Instant::now();
+    let mut rig = rex_input_rig_with_config(start, grace_config(grace));
+    rig.start();
+    for tick in 0..=200 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.push_key(16, true);
+    rig.owner.push_key(17, true);
+    let mut tick = 201;
+    let mut red_lost = false;
+    let mut released = false;
+    for (index, (at, len, main_runs)) in stalls.iter().copied().enumerate() {
+        while tick <= at {
+            separated_tick(&mut rig, start, tick, 5);
+            red_lost |= !released && rig.downs() > 0 && !rig.engine.treatments().contains_key(&mic);
+            tick += 1;
+        }
+        if release_before_stall == Some(index) {
+            rig.owner.push_key(16, false);
+            rig.owner.push_key(17, false);
+            released = true;
+        }
+        let end = at + len;
+        if main_runs {
+            while tick <= end {
+                rig.clock.set(start + ms(tick));
+                if tick.is_multiple_of(5) {
+                    rig.main();
+                }
+                tick += 1;
+            }
+        } else {
+            tick = end + 1;
+            rig.clock.set(start + ms(end));
+        }
+    }
+    while tick <= end_ms {
+        separated_tick(&mut rig, start, tick, 5);
+        red_lost |= !released && rig.downs() > 0 && !rig.engine.treatments().contains_key(&mic);
+        tick += 1;
+    }
+    let held = rig
+        .calls
+        .borrow()
+        .iter()
+        .map(|(_, d)| *d)
+        .collect::<Vec<_>>();
+    if !released {
+        rig.owner.push_key(16, false);
+        rig.owner.push_key(17, false);
+    }
+    for t in end_ms + 1..=end_ms + 60 {
+        separated_tick(&mut rig, start, t, 5);
+    }
+    let after = rig
+        .calls
+        .borrow()
+        .iter()
+        .map(|(_, d)| *d)
+        .collect::<Vec<_>>();
+    stop_owner(&mut rig);
+    (held, red_lost, after)
+}
+
+// AIDEV-NOTE: sustained-mic grace plan RED (test-only). Within the proposed 250ms anchored
+// grace, the reviewed design must keep the owned Hold mic and its red until physical release.
+#[test]
+fn sustained_mic_grace_red_136ms_and_repeated_recovered_gaps_keep_owned_hold() {
+    type Stalls = Vec<(u64, u64, bool)>;
+    let cases: [(&str, Stalls); 3] = [
+        ("process 136ms", vec![(400, 136, false)]),
+        ("owner-only 136ms", vec![(400, 136, true)]),
+        (
+            "three recovered 120ms gaps",
+            vec![(400, 120, false), (900, 120, true), (1400, 120, false)],
+        ),
+    ];
+    let mut results = vec![];
+    for (case, stalls) in cases {
+        let (held, red_lost, after) = sustained_mic_run(&stalls, None, 2000);
+        println!("[grace-red] {case}: held={held:?} red_lost={red_lost} after={after:?}");
+        results.push((case, held, red_lost, after));
+    }
+    assert!(
+        results
+            .iter()
+            .all(|(_, held, red_lost, after)| held == &[true]
+                && !red_lost
+                && after == &[true, false]),
+        "owned Hold mic must survive soft gaps within grace: {results:?}"
+    );
+}
+
+// Guards (green before and after): beyond grace releases exactly once with no reassert while
+// still held; a physical release queued before/during a gap is cleaned promptly, never deferred.
+#[test]
+fn sustained_mic_grace_guard_expiry_and_physical_release_clean_once() {
+    let (held, _, after) = sustained_mic_run(&[(400, 300, false)], None, 2000);
+    assert_eq!(
+        (held, after),
+        (vec![true, false], vec![true, false]),
+        "300ms stall exceeds grace: one up, no reassert"
+    );
+    let (held, _, after) = sustained_mic_run(&[(400, 136, false)], Some(0), 600);
+    assert_eq!(
+        (held, after),
+        (vec![true, false], vec![true, false]),
+        "physical up across a gap cleans once"
+    );
+}
+
+// Paired default-off: without hold_grace_ms the existing 50ms policy still cuts off at 60ms.
+#[test]
+fn sustained_mic_grace_default_off_keeps_existing_cutoff() {
+    for (case, stall) in [
+        ("process 60ms", (400, 60, false)),
+        ("owner-only 60ms", (400, 60, true)),
+    ] {
+        let (held, red_lost, after) = sustained_mic_run_with(None, &[stall], None, 2000);
+        assert_eq!(
+            (held, red_lost, after),
+            (vec![true, false], true, vec![true, false]),
+            "{case}"
+        );
+    }
+}
+
+// Real Actor, opt-in G=250: hard faults during/around a hold always clean at once and
+// never replay; only the typed forward soft gap is preserved.
+#[test]
+fn sustained_mic_grace_real_actor_hard_faults_clean_immediately() {
+    for cause in ["read", "selector", "overflow", "parser"] {
+        let start = Instant::now();
+        let mut rig = rex_input_rig_with_config(start, grace_config(Some(250)));
+        rig.start();
+        for tick in 0..=200 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        rig.owner.push_key(16, true);
+        rig.owner.push_key(17, true);
+        for tick in 201..=400 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        assert_eq!(rig.downs(), 1, "{cause}: precondition");
+        match cause {
+            "read" => rig.owner.fail_read(),
+            "selector" => rig.owner.push_selector(1, 6),
+            "overflow" => {
+                for _ in 0..300 {
+                    rig.owner.push_rpc(serde_json::json!({"m":"unrelated"}));
+                }
+            }
+            // A balanced but malformed JSON object on the real RPC channel reaches
+            // serde_json and fails (`take_json` -> "malformed RPC JSON frame").
+            _ => rig.owner.push_raw({
+                let body = br#"{"m":}"#;
+                let mut r = vec![0u8; 64];
+                r[..3].copy_from_slice(&[0x06, 0x02, body.len() as u8]);
+                r[3..3 + body.len()].copy_from_slice(body);
+                r
+            }),
+        }
+        if cause == "parser" {
+            let mut acc = String::from(r#"{"m":}"#);
+            assert!(
+                crate::creator_micro::take_json_for_tests(&mut acc).is_err(),
+                "fixture is a genuine parser fault"
+            );
+        }
+        for tick in 401..=460 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        let calls = rig
+            .calls
+            .borrow()
+            .iter()
+            .map(|(_, d)| *d)
+            .collect::<Vec<_>>();
+        assert_eq!(calls, [true, false], "{cause}: hard fault cleans at once");
+        for tick in 461..=1500 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        assert_eq!(
+            rig.calls.borrow().iter().filter(|(_, d)| *d).count(),
+            1,
+            "{cause}: no replay while still physically held"
+        );
+        stop_owner(&mut rig);
+    }
+}
+
+fn rpc_chunk(text: &str) -> Vec<u8> {
+    let mut r = vec![0u8; 64];
+    r[..3].copy_from_slice(&[0x06, 0x02, text.len() as u8]);
+    r[3..3 + text.len()].copy_from_slice(text.as_bytes());
+    r
+}
+
+// AIDEV-NOTE: review fix 1 RED. Normally scheduled (no >50ms gap) observable incomplete
+// input is a HARD boundary for an owned opted-in Hold: immediate up/red-off, hard
+// generation advanced, and a later completion or recovered timing must not reassert.
+// Control: a fragment completed within ONE owner drain is not observable partial.
+#[test]
+fn sustained_mic_grace_review_partial_input_without_gap_is_hard() {
+    let mic: crate::device::Address = "creator-micro:rex/16".to_string().try_into().unwrap();
+    for (case, during_grace) in [
+        ("partial outside grace", false),
+        ("partial during grace", true),
+    ] {
+        let start = Instant::now();
+        let mut rig = rex_input_rig_with_config(start, grace_config(Some(250)));
+        rig.start();
+        for tick in 0..=200 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        rig.owner.push_key(16, true);
+        rig.owner.push_key(17, true);
+        for tick in 201..=400 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        assert_eq!(rig.downs(), 1, "{case}: precondition");
+        let mut tick = 401;
+        if during_grace {
+            // Process stall, then the owner reports the soft gap and main opens an episode
+            // in the SAME instant (before any post-gap drain fence exists).
+            rig.clock.set(start + ms(481));
+            rig.owner.step();
+            rig.main();
+            assert!(
+                rig.turns.episodes.contains_key("creator-micro"),
+                "{case}: in grace"
+            );
+            assert_eq!(rig.downs(), 1, "{case}: preserved by grace");
+            tick = 482;
+        }
+        // Incomplete JSON object observable at the owner boundary; owner keeps reading
+        // empty at normal 1ms cadence (no timing gap).
+        rig.owner.push_raw(rpc_chunk(r#"{"m":"#));
+        for t in tick..tick + 20 {
+            separated_tick(&mut rig, start, t, 5);
+        }
+        let calls = rig
+            .calls
+            .borrow()
+            .iter()
+            .map(|(_, d)| *d)
+            .collect::<Vec<_>>();
+        assert_eq!(calls, [true, false], "{case}: hard cleanup at once");
+        assert!(
+            !rig.engine.treatments().contains_key(&mic),
+            "{case}: red off"
+        );
+        // Completion of that frame plus healthy timing later: no reassert while held.
+        rig.owner.push_raw(rpc_chunk(r#""unrelated"}"#));
+        // A duplicate down for the STILL-held key (e.g. a re-sent frame) must not
+        // reassert: hard cleanup keeps held members quarantined until physical release.
+        rig.owner.push_key(16, true);
+        for t in tick + 20..tick + 600 {
+            separated_tick(&mut rig, start, t, 5);
+        }
+        assert_eq!(
+            rig.downs(),
+            1,
+            "{case}: no replay/reassert while still held"
+        );
+        stop_owner(&mut rig);
+    }
+    // Control: a fragment and its completion both read within the same owner drain.
+    let start = Instant::now();
+    let mut rig = rex_input_rig_with_config(start, grace_config(Some(250)));
+    rig.start();
+    for tick in 0..=200 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.push_key(16, true);
+    rig.owner.push_key(17, true);
+    for tick in 201..=400 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.push_raw(rpc_chunk(r#"{"m":"#));
+    rig.owner.push_raw(rpc_chunk(r#""unrelated"}"#));
+    for t in 401..=1000 {
+        separated_tick(&mut rig, start, t, 5);
+    }
+    assert_eq!(
+        rig.calls
+            .borrow()
+            .iter()
+            .map(|(_, d)| *d)
+            .collect::<Vec<_>>(),
+        [true],
+        "control: completed within one drain is not observable partial"
+    );
+    stop_owner(&mut rig);
+}
+
+/// Opt-in G=250 rig settled with the mic (AG16+17) owned at normal cadence.
+fn owned_grace_mic(start: Instant) -> Rig {
+    let mut rig = rex_input_rig_with_config(start, grace_config(Some(250)));
+    rig.start();
+    for tick in 0..=200 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.push_key(16, true);
+    rig.owner.push_key(17, true);
+    for tick in 201..=400 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    assert_eq!(rig.downs(), 1, "precondition: owned");
+    rig
+}
+fn hard_generation(rig: &Rig) -> u64 {
+    rig.owner.hard_generation()
+}
+
+// AIDEV-NOTE: partial-exit review RED. EVERY owner-cycle exit that exposes buffered partial
+// input (128-count exhaustion, 5ms time budget, Pending read) must finalize hard partial
+// state in that SAME owner step, so main's very next turn (no further owner steps) cleans
+// the owned Hold. The generation advances once per unresolved partial, not per yield.
+#[test]
+fn sustained_mic_grace_partial_exit_paths_finalize_on_first_exposure() {
+    let mic: crate::device::Address = "creator-micro:rex/16".to_string().try_into().unwrap();
+    for (case, during_grace) in [
+        ("count", false),
+        ("count", true),
+        ("budget", false),
+        ("pending", false),
+        ("pending", true),
+    ] {
+        let label = format!("{case} during_grace={during_grace}");
+        let start = Instant::now();
+        let mut rig = owned_grace_mic(start);
+        let mut at = 401;
+        if during_grace {
+            rig.clock.set(start + ms(481));
+            rig.owner.step();
+            rig.main();
+            assert!(
+                rig.turns.episodes.contains_key("creator-micro"),
+                "{label}: in grace"
+            );
+            at = 482;
+        }
+        rig.clock.set(start + ms(at));
+        match case {
+            "count" => {
+                for i in 0..127 {
+                    rig.owner
+                        .push_rpc(serde_json::json!({"id": 90000 + i, "result": {}}));
+                }
+                rig.owner.push_raw(rpc_chunk(r#"{"m":"#));
+            }
+            "budget" => {
+                rig.owner
+                    .push_rpc(serde_json::json!({"id": 90000, "result": {}}));
+                rig.owner.push_raw(rpc_chunk(r#"{"m":"#));
+                rig.owner.set_read_step(ms(3));
+            }
+            _ => {
+                rig.owner.push_raw(rpc_chunk(r#"{"m":"#));
+                rig.owner.set_gate(Gate::Read, true);
+            }
+        }
+        let before = hard_generation(&rig);
+        rig.owner.step();
+        rig.owner.set_read_step(Duration::ZERO);
+        let after_first = hard_generation(&rig);
+        // Main IMMEDIATELY, no further owner step.
+        rig.main();
+        let calls = rig
+            .calls
+            .borrow()
+            .iter()
+            .map(|(_, d)| *d)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            after_first,
+            before + 1,
+            "{label}: one hard advance in the exposing step"
+        );
+        assert_eq!(
+            calls,
+            [true, false],
+            "{label}: first exposed partial cleans at once"
+        );
+        assert!(
+            !rig.engine.treatments().contains_key(&mic),
+            "{label}: red off"
+        );
+        // Repeated yields of the SAME unresolved partial: no further advance.
+        for t in at + 1..at + 6 {
+            rig.clock.set(start + ms(t));
+            rig.owner.step();
+            rig.main();
+        }
+        assert_eq!(
+            hard_generation(&rig),
+            before + 1,
+            "{label}: once per unresolved partial"
+        );
+        // Duplicate held down, then completion and healthy timing: no reassert.
+        rig.owner.set_gate(Gate::Read, false);
+        rig.owner.push_key(16, true);
+        rig.owner.push_raw(rpc_chunk(r#""unrelated"}"#));
+        for t in at + 6..at + 600 {
+            separated_tick(&mut rig, start, t, 5);
+        }
+        assert_eq!(rig.downs(), 1, "{label}: no reassert while held");
+        stop_owner(&mut rig);
+    }
+}
+
+// Controls (unchanged policy): a fragment completed within one owner cycle is never hard,
+// including when the cycle also ends by count exhaustion; denied up retries at hard cleanup.
+#[test]
+fn sustained_mic_grace_partial_exit_controls_and_denied_up_retry() {
+    let start = Instant::now();
+    let mut rig = owned_grace_mic(start);
+    let before = hard_generation(&rig);
+    rig.clock.set(start + ms(401));
+    rig.owner.push_raw(rpc_chunk(r#"{"m":"#));
+    rig.owner.push_raw(rpc_chunk(r#""unrelated"}"#));
+    rig.owner.step();
+    rig.main();
+    assert_eq!(
+        hard_generation(&rig),
+        before,
+        "completed within one cycle: not hard"
+    );
+    assert_eq!(rig.downs(), 1);
+    assert!(rig.engine.output_down(), "still owned");
     stop_owner(&mut rig);
 }

@@ -55,6 +55,11 @@ pub enum Action {
         mode: Mode,
         /// Required for tap-hold, forbidden for the other modes. No hidden threshold.
         tap_ms: Option<u64>,
+        /// Optional, Hold-only: bounded preservation of already-owned output across a
+        /// soft transport-timing gap, measured from the last pre-gap observation.
+        /// Absent = existing 50 ms cleanup. Applies to every key using this action.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_grace_ms: Option<u64>,
     },
     TapHoldChords {
         tap_keys: Vec<String>,
@@ -70,12 +75,29 @@ impl Action {
         }
         match self {
             Self::TapHoldChords { hold_ms, .. } => validate_duration(*hold_ms, "hold_ms"),
-            Self::Chord { mode, tap_ms, .. } => match (mode, tap_ms) {
-                (Mode::TapHold, Some(ms)) if *ms > 0 => Ok(()),
-                (Mode::TapHold, _) => bail!("tap-hold requires an explicit positive tap_ms"),
-                (_, None) => Ok(()),
-                _ => bail!("tap_ms is only valid for tap-hold"),
-            },
+            Self::Chord {
+                mode,
+                tap_ms,
+                hold_grace_ms,
+                ..
+            } => {
+                match (mode, tap_ms) {
+                    (Mode::TapHold, Some(ms)) if *ms > 0 => {}
+                    (Mode::TapHold, _) => bail!("tap-hold requires an explicit positive tap_ms"),
+                    (_, None) => {}
+                    _ => bail!("tap_ms is only valid for tap-hold"),
+                }
+                match (mode, hold_grace_ms) {
+                    (_, None) => Ok(()),
+                    (Mode::Hold, Some(ms)) if HOLD_GRACE_MS.contains(ms) => Ok(()),
+                    (Mode::Hold, Some(_)) => bail!(
+                        "hold_grace_ms must be between {} and {} (omit it to disable)",
+                        HOLD_GRACE_MS.start(),
+                        HOLD_GRACE_MS.end()
+                    ),
+                    _ => bail!("hold_grace_ms is only valid for mode = \"hold\""),
+                }
+            }
         }
     }
 
@@ -91,6 +113,11 @@ impl Action {
         [Some(first), second].into_iter().flatten()
     }
 }
+
+/// AIDEV-NOTE: reviewed bound. <=50 equals the existing loss policy (no effect); 250 caps
+/// the extra observable-uncertainty window (sustained-mic-configurable-grace-plan-review).
+/// Raising the ceiling needs a new review: it lengthens a stuck chord after a dropped up.
+pub const HOLD_GRACE_MS: std::ops::RangeInclusive<u64> = 51..=250;
 
 fn validate_duration(ms: u64, field: &str) -> Result<()> {
     if ms == 0
@@ -370,6 +397,77 @@ mod tests {
     }
     const ACTION: &str =
         "[actions.dictate]\nkind='chord'\nkeys=['ctrl','opt','d']\nmode='tap-hold'\ntap_ms=300\n";
+    // AIDEV-NOTE: sustained-mic configurable grace (plan, intentional RED until the
+    // reviewed implementation). Per-action, Hold-only, opt-in; absent = current policy.
+    #[test]
+    fn hold_grace_ms_round_trips_and_absent_serialization_is_unchanged() {
+        let hold =
+            "adapter='test'\n[actions.mic]\nkind='chord'\nkeys=['ctrl','opt','d']\nmode='hold'\n";
+        let absent = parse(hold).unwrap().definition.actions["mic"].clone();
+        assert_eq!(
+            serde_json::to_string(&absent).unwrap(),
+            r#"{"kind":"chord","keys":["ctrl","opt","d"],"mode":"hold","tap_ms":null}"#,
+            "absent field: byte-identical legacy JSON"
+        );
+        let present = parse(&format!("{hold}hold_grace_ms=250\n"))
+            .unwrap()
+            .definition
+            .actions["mic"]
+            .clone();
+        let json = serde_json::to_string(&present).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"chord","keys":["ctrl","opt","d"],"mode":"hold","tap_ms":null,"hold_grace_ms":250}"#
+        );
+        assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), present);
+        let toml_text = toml::to_string(&present).unwrap();
+        assert!(toml_text.contains("hold_grace_ms = 250"), "{toml_text}");
+        assert_eq!(toml::from_str::<Action>(&toml_text).unwrap(), present);
+        for bad in [
+            r#"{"kind":"chord","keys":["d"],"mode":"hold","hold_grace_ms":null}"#,
+            r#"{"kind":"chord","keys":["d"],"mode":"hold","hold_grace_ms":"250"}"#,
+            r#"{"kind":"chord","keys":["d"],"mode":"hold","hold_grace_ms":250.5}"#,
+            r#"{"kind":"chord","keys":["d"],"mode":"hold","hold_grace_ms":-1}"#,
+            r#"{"kind":"chord","keys":["d"],"mode":"hold","hold_grace_ms":18446744073709551616}"#,
+            r#"{"kind":"tap-hold-chords","tap_keys":["enter"],"hold_keys":["shift","enter"],"hold_ms":300,"hold_grace_ms":250}"#,
+        ] {
+            let parsed = serde_json::from_str::<Action>(bad);
+            assert!(
+                parsed.is_err()
+                    || parsed.as_ref().unwrap().validate().is_err()
+                    || bad.contains("null"),
+                "accepted {bad}"
+            );
+        }
+    }
+    #[test]
+    fn hold_grace_ms_is_optional_hold_only_and_bounded() {
+        let hold =
+            "adapter='test'\n[actions.mic]\nkind='chord'\nkeys=['ctrl','opt','d']\nmode='hold'\n";
+        assert!(
+            parse(hold).is_ok(),
+            "existing configs without the field stay valid"
+        );
+        for ms in [51, 136, 250] {
+            let text = format!("{hold}hold_grace_ms={ms}\n");
+            assert!(
+                parse(&text).is_ok(),
+                "hold_grace_ms={ms} must be accepted: {:?}",
+                parse(&text).err()
+            );
+        }
+        for invalid in [
+            format!("{hold}hold_grace_ms=0\n"),
+            format!("{hold}hold_grace_ms=50\n"),
+            format!("{hold}hold_grace_ms=251\n"),
+            format!("{hold}hold_grace_ms=-1\n"),
+            hold.replace("mode='hold'", "mode='toggle'\nhold_grace_ms=250"),
+            hold.replace("mode='hold'", "mode='tap-hold'\ntap_ms=300\nhold_grace_ms=250"),
+            "adapter='test'\n[actions.send]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['shift','enter']\nhold_ms=300\nhold_grace_ms=250\n".into(),
+        ] {
+            assert!(parse(&invalid).is_err(), "accepted {invalid}");
+        }
+    }
     #[test]
     fn two_chord_action_requires_explicit_positive_timing_and_distinct_fields() {
         let valid = "adapter='test'\n[actions.send]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['shift','enter']\nhold_ms=300\n";

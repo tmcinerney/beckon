@@ -178,6 +178,8 @@ struct Control {
     mode: Option<Mode>,
     tap: Option<Duration>,
     hold_chord: Option<Chord>,
+    /// Opt-in Chord Hold grace (reviewed 51..=250 ms); None = existing cleanup.
+    hold_grace: Option<Duration>,
     hold_fired: bool,
     quarantined: bool,
     pulse_cleanup: Option<Chord>,
@@ -521,8 +523,18 @@ impl<E: Emitter> Switches<E> {
                     .action
                     .as_ref()
                     .map(|name| &device.definition.actions[name]);
+                let hold_grace = match action {
+                    Some(Action::Chord {
+                        mode: Mode::Hold,
+                        hold_grace_ms: Some(ms),
+                        ..
+                    }) => Some(Duration::from_millis(*ms)),
+                    _ => None,
+                };
                 let (chord, mode, tap, hold_chord) = match action {
-                    Some(Action::Chord { keys, mode, tap_ms }) => (
+                    Some(Action::Chord {
+                        keys, mode, tap_ms, ..
+                    }) => (
                         Some(Chord::parse(keys)?),
                         Some(*mode),
                         tap_ms.map(Duration::from_millis),
@@ -549,6 +561,7 @@ impl<E: Emitter> Switches<E> {
                     mode,
                     tap,
                     hold_chord,
+                    hold_grace,
                     hold_fired: false,
                     quarantined: false,
                     pulse_cleanup: None,
@@ -802,25 +815,73 @@ impl<E: Emitter> Switches<E> {
     pub fn reset_device(&mut self, device: &str) -> Result<()> {
         self.reset_controls(device, |_| true)
     }
+    /// AIDEV-NOTE: soft-gap preservation scope. A control is protectable only while it
+    /// is an opted-in Chord Hold that currently OWNS output (down), has held members, no
+    /// quarantine, no release/pulse debt and no ACTIVE failure. Returns each such control's
+    /// grace so the controller can keep a per-control deadline (never per device).
+    pub fn protectable_holds(&self, device: &str) -> Vec<(String, Duration)> {
+        self.controls
+            .iter()
+            .filter(|c| {
+                c.device == device
+                    && c.mode == Some(Mode::Hold)
+                    && c.down
+                    && !c.held.is_empty()
+                    && !c.quarantined
+                    && !c.release_debt
+                    && c.pulse_cleanup.is_none()
+                    && !c.last_failure.as_ref().is_some_and(|f| f.active)
+            })
+            .filter_map(|c| c.hold_grace.map(|g| (c.name.clone(), g)))
+            .collect()
+    }
+    /// Whether the named control is still protectable (live membership, owned output).
+    pub fn hold_protectable(&self, device: &str, name: &str) -> bool {
+        self.protectable_holds(device)
+            .iter()
+            .any(|(n, _)| n == name)
+    }
+    /// Uncertainty cleanup for everything EXCEPT the named protected controls, with the
+    /// exact `release_ownership` semantics (output release + debt retry, held members kept
+    /// quarantined until physical release). Protected controls keep membership/red.
+    pub fn release_ownership_except(
+        &mut self,
+        device: &str,
+        keep: &BTreeSet<String>,
+    ) -> Result<()> {
+        self.release_matching(device, |c| !keep.contains(&c.name))
+    }
+    /// Soft-boundary cleanup for everything EXCEPT the named protected controls, with
+    /// exactly today's `reset_device` (Reset) semantics for those controls.
+    pub fn reset_device_except(&mut self, device: &str, keep: &BTreeSet<String>) -> Result<()> {
+        self.reset_controls(device, |c| !keep.contains(&c.name))
+    }
+    /// Expiry/hard cleanup of exactly one protected control (`release_ownership` semantics).
+    pub fn release_ownership_of(&mut self, device: &str, name: &str) -> Result<()> {
+        self.release_matching(device, |c| c.name == name)
+    }
+    fn release_matching(&mut self, device: &str, scope: impl Fn(&Control) -> bool) -> Result<()> {
+        let held: Vec<(usize, BTreeSet<Address>)> = self
+            .controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.device == device && scope(c) && !c.held.is_empty())
+            .map(|(i, c)| (i, c.held.clone()))
+            .collect();
+        let result = self.reset_controls(device, scope);
+        for (i, members) in held {
+            let c = &mut self.controls[i];
+            c.held = members;
+            c.quarantined = true;
+        }
+        result
+    }
     /// Controller-only ownership-watchdog cleanup: identical owned-output release
     /// and debt semantics as `reset_device`, but members still known physically
     /// held stay held+quarantined, so a duplicate down cannot reassert or navigate
     /// before the last member's physical release.
     pub fn release_ownership(&mut self, device: &str) -> Result<()> {
-        let held: Vec<(usize, BTreeSet<Address>)> = self
-            .controls
-            .iter()
-            .enumerate()
-            .filter(|(_, control)| control.device == device && !control.held.is_empty())
-            .map(|(index, control)| (index, control.held.clone()))
-            .collect();
-        let result = self.reset_device(device);
-        for (index, members) in held {
-            let control = &mut self.controls[index];
-            control.held = members;
-            control.quarantined = true;
-        }
-        result
+        self.release_matching(device, |_| true)
     }
     /// Capture-starvation cleanup: identical per-control reset semantics, but only
     /// for controls whose decisions depend on precision timing (TapHoldChords and
@@ -831,7 +892,7 @@ impl<E: Emitter> Switches<E> {
     fn timed(control: &Control) -> bool {
         control.hold_chord.is_some() || control.mode == Some(Mode::TapHold)
     }
-    fn reset_controls(&mut self, device: &str, scope: fn(&Control) -> bool) -> Result<()> {
+    fn reset_controls(&mut self, device: &str, scope: impl Fn(&Control) -> bool) -> Result<()> {
         let mut failure = None;
         for control in &mut self.controls {
             if control.device != device || !scope(control) {

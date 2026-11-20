@@ -62,6 +62,7 @@ fn legacy_taphold_config() -> DeviceConfig {
             keys: vec!["enter".into()],
             mode: crate::device::Mode::TapHold,
             tap_ms: Some(300),
+            hold_grace_ms: None,
         },
     );
     config

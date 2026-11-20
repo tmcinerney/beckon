@@ -5,6 +5,8 @@ mod actor_integration;
 #[cfg(test)]
 mod diagnostic_tests;
 #[cfg(test)]
+mod grace_tests;
+#[cfg(test)]
 mod ordinary_tests;
 #[cfg(test)]
 mod rearm_tests;
@@ -15,8 +17,8 @@ use crate::{
     device::{Action, Address, DeviceConfig},
     display::{
         CaptureClaim, CaptureConsume, CaptureId, CaptureRequest, CaptureRequestOutcome,
-        CaptureToken, DeviceEvent, DeviceInputBatch, DisplaySet, InputBatch, InputContinuity,
-        InputPollBudget, InputPollMode, TransportEpoch, TypedFailure,
+        CaptureToken, DeviceEvent, DeviceInputBatch, DisplaySet, DrainFence, InputBatch,
+        InputContinuity, InputPollBudget, InputPollMode, TransportEpoch, TypedFailure,
     },
     switches::{ControlFailure, Emitter, Switches, output_diagnostic},
 };
@@ -37,6 +39,21 @@ struct Control {
 
 /// Ordinary actor trust bound: original receipt and owner liveness age.
 const ORDINARY_AGE: Duration = Duration::from_millis(50);
+
+/// AIDEV-NOTE: one bounded soft-uncertainty episode per device. Deadlines are PER
+/// opted-in owned Hold control, fixed at `anchor + G` when the episode starts (anchor =
+/// last pre-uncertainty observation); never re-anchored or extended. Ends only by
+/// per-control expiry (checked first), hard cleanup, physical release or a coherent
+/// post-gap drain fence that main has applied (recovery). Grants no new authority.
+struct Episode {
+    anchor: Instant,
+    /// Ordered frontier every soft boundary of this episode is known to be at or before.
+    boundary: u64,
+    deadlines: BTreeMap<String, Instant>,
+    /// Backward/inconsistent/future fence evidence seen: this episode can only end by
+    /// expiry, hard cleanup or physical release (fail closed), never by recovery.
+    tainted: bool,
+}
 
 /// An accepted physical binding edge for immediate owner-thread dispatch only.
 /// Private fields and move-only ownership keep IPC/key strings from forging it.
@@ -92,10 +109,7 @@ fn ordered_prefix(batch: &InputBatch, budget: InputPollBudget, now: Instant) -> 
         && batch.continuity == InputContinuity::Continuous
         && batch.raw_frames < budget.max_raw_frames
         && now < budget.deadline
-        && !batch
-            .events
-            .iter()
-            .any(|event| matches!(event, DeviceEvent::Reset { .. }))
+        && !batch.events.iter().any(DeviceEvent::is_boundary)
 }
 
 #[derive(Default, Debug)]
@@ -119,6 +133,19 @@ pub struct TurnController {
     /// Last coherent same-epoch owner empty-read time (ownership watchdog only).
     /// Never refreshed by an unavailable, future or backward snapshot.
     live: BTreeMap<String, Instant>,
+    /// Known same-epoch hard-fault generation adopted while NOTHING was protected.
+    hard_base: BTreeMap<String, u64>,
+    /// Latest same-epoch hard generation observed in a coherent owner snapshot.
+    hard_seen: BTreeMap<String, u64>,
+    /// Latest coherent drain fence observed this epoch.
+    drains: BTreeMap<String, DrainFence>,
+    /// Ordered frontier main has actually APPLIED (any batch, trusted or not). Recovery
+    /// evidence only; never used for capture admission (that stays `applied`).
+    processed: BTreeMap<String, u64>,
+    episodes: BTreeMap<String, Episode>,
+    /// Devices whose owner fence evidence was invalid (future/backward/out-of-order)
+    /// in the CURRENT turn; any episode created or joined this turn is poisoned.
+    bad_fence: BTreeSet<String>,
 }
 
 impl TurnController {
@@ -155,6 +182,74 @@ impl TurnController {
             .map(|request| request.not_before + Duration::from_millis(5))
             .min()
     }
+    /// Start (or, if one exists, join WITHOUT re-anchoring) a soft-uncertainty episode.
+    /// Returns every control protected at its start, including ones that expired at once
+    /// (those got `release_ownership_of`), so the caller excludes them from cleanup.
+    fn soft_episode<E: Emitter>(
+        &mut self,
+        engine: &mut Switches<E>,
+        device: &str,
+        anchor: Instant,
+        boundary: u64,
+        now: Instant,
+    ) -> BTreeSet<String> {
+        if let Some(episode) = self.episodes.get_mut(device) {
+            episode.boundary = episode.boundary.max(boundary);
+            episode.tainted |= self.bad_fence.contains(device);
+        } else {
+            // Missing/changed baseline (an unobserved or intervening hard fault) cannot
+            // qualify: everything takes the existing cleanup path.
+            let baseline = self.hard_base.get(device);
+            if baseline.is_none() || baseline != self.hard_seen.get(device) || anchor > now {
+                return BTreeSet::new();
+            }
+            let deadlines: BTreeMap<_, _> = engine
+                .protectable_holds(device)
+                .into_iter()
+                .filter_map(|(name, grace)| anchor.checked_add(grace).map(|at| (name, at)))
+                .collect();
+            if deadlines.is_empty() {
+                return BTreeSet::new();
+            }
+            self.episodes.insert(
+                device.to_owned(),
+                Episode {
+                    anchor,
+                    boundary,
+                    deadlines,
+                    // AIDEV-NOTE: invalid fence evidence in the very turn that starts
+                    // the episode poisons it; a later healthy fence never clears taint.
+                    tainted: self.bad_fence.contains(device),
+                },
+            );
+        }
+        let keep = self.episodes[device].deadlines.keys().cloned().collect();
+        self.expire_episode(engine, device, now);
+        keep
+    }
+    /// Expiry FIRST: `now >= anchor + G` releases that control (`release_ownership`
+    /// semantics) and drops it; controls no longer protectable leave without action.
+    fn expire_episode<E: Emitter>(&mut self, engine: &mut Switches<E>, device: &str, now: Instant) {
+        let Some(episode) = self.episodes.get_mut(device) else {
+            return;
+        };
+        let mut expired = vec![];
+        episode.deadlines.retain(|name, deadline| {
+            if now >= *deadline {
+                expired.push(name.clone());
+                false
+            } else {
+                engine.hold_protectable(device, name)
+            }
+        });
+        if episode.deadlines.is_empty() {
+            self.episodes.remove(device);
+        }
+        for name in expired {
+            let _ = engine.release_ownership_of(device, &name);
+        }
+    }
+
     pub fn new(devices: &[DeviceConfig]) -> Self {
         let mut controls = BTreeMap::new();
         for device in devices {
@@ -202,6 +297,12 @@ impl TurnController {
             capture_sequence: 0,
             admitted: BTreeSet::new(),
             live: BTreeMap::new(),
+            hard_base: BTreeMap::new(),
+            hard_seen: BTreeMap::new(),
+            drains: BTreeMap::new(),
+            processed: BTreeMap::new(),
+            episodes: BTreeMap::new(),
+            bad_fence: BTreeSet::new(),
         }
     }
 
@@ -256,6 +357,11 @@ impl TurnController {
                 self.applied.remove(device);
                 self.admitted.remove(device);
                 self.live.remove(device);
+                self.episodes.remove(device);
+                self.hard_base.remove(device);
+                self.hard_seen.remove(device);
+                self.drains.remove(device);
+                self.processed.remove(device);
                 self.observed_at.insert(device.clone(), now);
                 self.epochs.insert(device.clone(), epoch);
                 if let Some(slot) = self.timing_slot(device) {
@@ -265,6 +371,7 @@ impl TurnController {
         }
         let actors: BTreeSet<_> = self.epochs.keys().cloned().collect();
         let now = clock();
+        self.bad_fence.clear();
         let mut valid = BTreeMap::new();
         let mut live_now = BTreeSet::new();
         for record in &mut batches {
@@ -293,6 +400,60 @@ impl TurnController {
                         live_now.insert(record.device.clone());
                     }
                 }
+                // AIDEV-NOTE: hard dominance. A changed same-epoch hard generation is a
+                // hard fault observed NOW (its Reset may still be queued behind soft
+                // records): protected ownership is cleaned immediately.
+                if let Some(owner) = record.batch.owner
+                    && owner.epoch == *epoch
+                {
+                    let device = record.device.clone();
+                    self.hard_seen.insert(device.clone(), owner.hard_generation);
+                    let protecting = self.episodes.contains_key(&device)
+                        || !engine.protectable_holds(&device).is_empty();
+                    match self.hard_base.get(&device).copied() {
+                        Some(base) if base != owner.hard_generation => {
+                            // Hard evidence with protected ownership: release now, keeping
+                            // still-held members quarantined until physical release (no
+                            // reassert from a later completion/duplicate down).
+                            if protecting {
+                                let _ = engine.release_ownership(&device);
+                                engine.cancel_pending(&device);
+                            }
+                            self.episodes.remove(&device);
+                            self.hard_base.insert(device.clone(), owner.hard_generation);
+                        }
+                        None if !protecting => {
+                            self.hard_base.insert(device.clone(), owner.hard_generation);
+                        }
+                        _ => {}
+                    }
+                    // A drain is acceptable only if not in the future and monotonic
+                    // with the previous one (same identity, or newer in BOTH seq and
+                    // time). Anything else is bad-clock evidence: drop it and taint any
+                    // open episode so it cannot recover.
+                    let previous = self.drains.get(&device).copied();
+                    let consistent = owner.drain.is_some_and(|drain| {
+                        drain.at <= now
+                            && previous.is_none_or(|old| {
+                                drain == old || (drain.seq > old.seq && drain.at >= old.at)
+                            })
+                    });
+                    match owner.drain {
+                        Some(drain) if consistent => {
+                            self.drains.insert(device, drain);
+                        }
+                        Some(_) => {
+                            self.drains.remove(&device);
+                            self.bad_fence.insert(device.clone());
+                            if let Some(episode) = self.episodes.get_mut(&device) {
+                                episode.tainted = true;
+                            }
+                        }
+                        None => {
+                            self.drains.remove(&device);
+                        }
+                    }
+                }
                 let Some(frontier) = record.batch.event_frontier else {
                     record.batch.drained = false;
                     continue;
@@ -310,18 +471,25 @@ impl TurnController {
         }
         let mut claimed = Vec::new();
         for device in &actors {
+            // Expiry FIRST, before any fresh post-stall evidence can recover.
+            self.expire_episode(engine, device, now);
             // Ownership watchdog: the last COHERENT owner liveness evidence expired.
             // This is demonstrated transport silence, so the device-wide reset stays.
-            if self
+            if let Some(anchor) = self
                 .live
                 .get(device)
-                .is_some_and(|at| now.duration_since(*at) > ORDINARY_AGE)
+                .copied()
+                .filter(|at| now.duration_since(*at) > ORDINARY_AGE)
             {
                 // AIDEV-NOTE: controller-only watchdog. The owner may still be
                 // Continuous and has NOT quarantined keys still physically held, so
                 // release owned output but keep those members quarantined until their
                 // physical release (a genuine shared Reset keeps reset_device below).
-                let _ = engine.release_ownership(device);
+                // Opted-in owned Holds get their bounded grace from the cached
+                // PRE-uncertainty observation (never the post-gap one).
+                let boundary = self.processed.get(device).copied().unwrap_or(0);
+                let keep = self.soft_episode(engine, device, anchor, boundary, now);
+                let _ = engine.release_ownership_except(device, &keep);
                 engine.cancel_pending(device);
                 self.live.remove(device);
                 self.clean_at.remove(device);
@@ -506,6 +674,31 @@ impl TurnController {
         for (device, frontier) in &valid {
             self.applied.insert(device.clone(), *frontier);
         }
+        // AIDEV-NOTE: recovery fence, AFTER expiry. Requires a coherent drain strictly
+        // newer than the episode anchor, covering every soft boundary, with an unchanged
+        // known hard generation, and main having APPLIED through that drain's frontier.
+        // Ends the episode only; it grants no Continuous/capture/new-down authority.
+        for device in &actors {
+            self.expire_episode(engine, device, now);
+            let Some(episode) = self.episodes.get(device) else {
+                continue;
+            };
+            let recovered = !episode.tainted
+                && self.drains.get(device).is_some_and(|drain| {
+                    drain.at > episode.anchor
+                        && drain.at <= now
+                        && drain.frontier >= episode.boundary
+                        && self
+                            .processed
+                            .get(device)
+                            .is_some_and(|applied| *applied >= drain.frontier)
+                })
+                && self.hard_base.contains_key(device)
+                && self.hard_base.get(device) == self.hard_seen.get(device);
+            if recovered {
+                self.episodes.remove(device);
+            }
+        }
         for (device, token) in leases.tokens.clone() {
             let now = clock();
             let frontier = self.applied.get(&device).copied().unwrap_or(0);
@@ -657,7 +850,7 @@ impl TurnController {
             let continuous = previous.is_some_and(|previous| {
                 now >= previous && now.duration_since(previous) <= Duration::from_millis(50)
             });
-            let mut edges: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+            let mut edges: BTreeMap<String, (bool, bool)> = BTreeMap::new();
             let mut threshold_release = false;
             for event in &record.batch.events {
                 if let DeviceEvent::Key { address, pressed } = event {
@@ -668,7 +861,7 @@ impl TurnController {
                         && control.two_chord
                         && !engine.held_for(address)
                     {
-                        let flags = edges.entry(&control.id).or_default();
+                        let flags = edges.entry(control.id.clone()).or_default();
                         if *pressed {
                             flags.0 = true;
                         } else {
@@ -711,7 +904,8 @@ impl TurnController {
                 && clean
                 && actor_turn.live.contains(&record.device)
                 && downs_fresh
-                && !navigation_active;
+                && !navigation_active
+                && !self.episodes.contains_key(&record.device);
             let ambiguous = !clean
                 || !continuous
                 || (actors.contains(&record.device) && !self.admitted.contains(&record.device))
@@ -733,7 +927,37 @@ impl TurnController {
                         {
                             diag::timing::epoch(slot, *epoch, true);
                         }
+                        // Hard/unknown boundary ends any soft episode: full cleanup.
+                        self.episodes.remove(&device);
                         if let Err(error) = engine.reset_device(&device) {
+                            outcome.control_failures.push(ControlFailure {
+                                device: device.clone(),
+                                control: String::new(),
+                                code: output_diagnostic(&error),
+                            });
+                        }
+                        engine.cancel_pending(&device);
+                        trusted.remove(&device);
+                    }
+                    DeviceEvent::SoftReset { device, pre_gap } if device == record.device => {
+                        if let Some(slot) = self.timing_slot(&device)
+                            && let Some(epoch) = self.epochs.get(&device)
+                        {
+                            diag::timing::epoch(slot, *epoch, true);
+                        }
+                        // AIDEV-NOTE: a typed soft gap preserves ONLY opted-in owned Hold
+                        // controls (anchored at the Actor's PRE-gap observation); every other
+                        // control gets exactly today's Reset cleanup. Wrong epoch = hard.
+                        let keep = match (actor, record.batch.event_frontier) {
+                            (true, Some(frontier))
+                                if self.epochs.get(&device).copied()
+                                    == record.batch.transport_epoch =>
+                            {
+                                self.soft_episode(engine, &device, pre_gap, frontier, now)
+                            }
+                            _ => BTreeSet::new(),
+                        };
+                        if let Err(error) = engine.reset_device_except(&device, &keep) {
                             outcome.control_failures.push(ControlFailure {
                                 device: device.clone(),
                                 control: String::new(),
@@ -856,6 +1080,15 @@ impl TurnController {
                     }
                     _ => {}
                 }
+            }
+            // Ordered APPLICATION cursor (recovery evidence only; never capture admission).
+            if actor
+                && record.batch.transport_epoch.is_some()
+                && self.epochs.get(&record.device).copied() == record.batch.transport_epoch
+                && let Some(frontier) = record.batch.event_frontier
+            {
+                let processed = self.processed.entry(record.device.clone()).or_insert(0);
+                *processed = (*processed).max(frontier);
             }
             if clean {
                 if !actor {

@@ -36,6 +36,9 @@ pub(super) struct Record {
     pub connection_lost: bool,
     pub(super) seq: u64,
     pub frame: Option<TimedFrame>,
+    /// AIDEV-NOTE: Some(pre-gap empty time) ONLY for a forward same-epoch empty-read
+    /// timing gap. Every other frame-less record (overflow, faults) is HARD.
+    pub soft_gap: Option<Instant>,
 }
 
 struct Shared {
@@ -61,8 +64,23 @@ struct Shared {
     last_empty: Option<Instant>,
     partial: bool,
     continuity: InputContinuity,
+    /// Advances on every HARD input/output fault; fails closed (stop) on exhaustion.
+    hard_generation: u64,
+    drain_seq: u64,
+    drain: Option<crate::display::DrainFence>,
 }
 impl Shared {
+    /// Record a hard fault. Exhaustion is a counter fault, never a wrap.
+    fn hard(&mut self) -> bool {
+        match self.hard_generation.checked_add(1) {
+            Some(next) => {
+                self.hard_generation = next;
+                self.drain = None;
+                true
+            }
+            None => false,
+        }
+    }
     fn diagnostic_context(&self) -> diag::Context {
         diag::Context {
             epoch: Some(self.epoch),
@@ -81,6 +99,8 @@ pub(super) struct Delivery {
     /// Same-lock snapshot of the owner's CURRENT epoch and its last exhausted
     /// empty read. None on contention. Never used to relabel delivered records.
     pub liveness: Option<(TransportEpoch, Instant)>,
+    /// Same-lock hard generation + last coherent drain fence. None on contention.
+    pub owner: Option<crate::display::OwnerStatus>,
 }
 
 #[derive(Clone)]
@@ -108,8 +128,11 @@ impl Endpoint {
                 epoch: s.epoch,
                 seq: s.frontier,
                 frame: None,
+                soft_gap: None,
             });
         }
+        s.hard_generation = u64::MAX;
+        s.drain = None;
     }
     fn new(actor: u64) -> Self {
         Self {
@@ -143,6 +166,9 @@ impl Endpoint {
                 last_empty: None,
                 partial: false,
                 continuity: InputContinuity::Unknown,
+                hard_generation: 0,
+                drain_seq: 0,
+                drain: None,
             })),
             stop: Arc::new(AtomicBool::new(false)),
         }
@@ -314,6 +340,7 @@ impl Endpoint {
                 partial: false,
                 continuity: InputContinuity::Unknown,
                 liveness: None,
+                owner: None,
             };
         };
         let fault = s.overflow.is_some();
@@ -335,6 +362,11 @@ impl Endpoint {
             partial: s.partial,
             continuity: s.continuity,
             liveness: s.last_empty.map(|at| (s.epoch, at)),
+            owner: Some(crate::display::OwnerStatus {
+                epoch: s.epoch,
+                hard_generation: s.hard_generation,
+                drain: s.drain,
+            }),
         }
     }
     pub fn submit(
@@ -544,6 +576,9 @@ struct Actor {
     blocked_write: Option<Vec<u8>>,
     shutdown_clear: Option<OutputTx>,
     shutdown_prepared: bool,
+    /// An incomplete frame was still buffered at the end of a drain and has already been
+    /// reported HARD once; cleared when the accumulator is empty again (bounded policy).
+    partial_hard: bool,
 }
 
 fn reports(method: &str, params: Value, id: i64) -> Result<Vec<Vec<u8>>> {
@@ -580,12 +615,18 @@ impl Actor {
             blocked_write: None,
             shutdown_clear: None,
             shutdown_prepared: false,
+            partial_hard: false,
         }
     }
     fn enqueue(&mut self, frame: Option<TimedFrame>) {
-        self.enqueue_record(frame, false);
+        self.enqueue_record(frame, false, None);
     }
-    fn enqueue_record(&mut self, frame: Option<TimedFrame>, connection_lost: bool) {
+    fn enqueue_record(
+        &mut self,
+        frame: Option<TimedFrame>,
+        connection_lost: bool,
+        soft_gap: Option<Instant>,
+    ) {
         let mut s = self.endpoint.shared.lock().unwrap();
         let key = frame.as_ref().and_then(|frame| {
             if frame.value["m"] != "v.oai.hid" {
@@ -655,7 +696,13 @@ impl Actor {
                 seq: s.frontier,
                 epoch: s.epoch,
                 frame: None,
+                soft_gap: None,
             });
+            if !s.hard() {
+                self.endpoint
+                    .counter_fault(&mut s, (self.pad.as_ref().unwrap().clock)());
+                return;
+            }
             s.quarantined |= s.held;
             s.observation.last_failure = Some(TypedFailure {
                 code: DiagnosticCode::InputFailed,
@@ -688,6 +735,7 @@ impl Actor {
             seq,
             frame,
             connection_lost,
+            soft_gap,
         });
     }
     fn fail(&mut self, code: DiagnosticCode, now: Instant) {
@@ -704,6 +752,9 @@ impl Actor {
             }
             s.capture = None;
             s.last_empty = None;
+            if !s.hard() {
+                self.endpoint.counter_fault(&mut s, now);
+            }
             s.quarantined |= s.held;
             s.continuity = InputContinuity::Lost;
             s.partial = self.pad.as_ref().is_some_and(|p| !p.acc.trim().is_empty());
@@ -723,7 +774,7 @@ impl Actor {
             self.endpoint.shared.lock().unwrap().uncertain_clears |= tx.clears;
         }
         self.job = None;
-        self.enqueue_record(None, true);
+        self.enqueue_record(None, true, None);
         self.closing = true;
         self.retry_at = Some(now + RETRY);
     }
@@ -902,6 +953,7 @@ impl Actor {
                 Poll::Ready(Ok(pad)) => {
                     self.opening = false;
                     self.pad = Some(pad);
+                    self.partial_hard = false;
                     {
                         let mut s = self.endpoint.shared.lock().unwrap();
                         let Some(connection) = s.epoch.connection.checked_add(1) else {
@@ -909,6 +961,11 @@ impl Actor {
                             return false;
                         };
                         s.epoch.connection = connection;
+                        s.drain = None;
+                        if !s.hard() {
+                            self.endpoint.counter_fault(&mut s, now);
+                            return false;
+                        }
                         s.uncertain_clears |= s.clear_bits;
                         s.clear_bits = 0;
                         s.desired = None;
@@ -980,6 +1037,7 @@ impl Actor {
         }
         let mut raw_frames = 0;
         let mut exhausted = false;
+        let mut yielded_on_empty = false;
         for _ in 0..128 {
             let pad = self.pad.as_mut().unwrap();
             if (pad.clock)() >= now + Duration::from_millis(5) {
@@ -1003,7 +1061,11 @@ impl Actor {
             } else {
                 let mut bytes = [0; REPORT_SIZE];
                 match pad.dev.actor_read(&mut bytes) {
-                    Poll::Pending => return false,
+                    Poll::Pending => {
+                        let at = (pad.clock)();
+                        self.finalize_partial(at);
+                        return false;
+                    }
                     Poll::Ready(Err(_)) => {
                         self.input_fault(Code::ReadError, now, 0);
                         return false;
@@ -1079,9 +1141,48 @@ impl Actor {
                         active: true,
                         recovery: Recovery::ReconnectDevice,
                     });
+                    // AIDEV-NOTE: ONLY a forward gap with no partial input is soft; a
+                    // backward clock or observed partial frame is a HARD fault.
+                    let soft = previous_empty.filter(|old| at >= *old && !partial);
+                    s.drain = None;
+                    self.partial_hard |= partial;
+                    if soft.is_none() && !s.hard() {
+                        self.endpoint.counter_fault(&mut s, at);
+                        return false;
+                    }
                     drop(s);
-                    self.enqueue(None);
+                    self.enqueue_record(None, false, soft);
                     break;
+                }
+                // AIDEV-NOTE: an incomplete frame still buffered at the END of a drain is
+                // observable partial input: a HARD boundary regardless of timing (once per
+                // unresolved partial; a fragment completed within one drain never gets here).
+                // It advances the persistent hard generation (seen by the controller even
+                // with no gap and no Reset) and invalidates the recovery fence. It does NOT
+                // enqueue a Reset: default-off/timed behaviour for frames spanning reads is
+                // unchanged; only protected (opted-in owned Hold) ownership is cleaned.
+                if partial {
+                    drop(s);
+                    yielded_on_empty = true;
+                    if !self.finalize_partial(at) {
+                        return false;
+                    }
+                    break;
+                }
+                self.partial_hard = false;
+                // Coherent recovery fence: this exact NONPARTIAL exhausted, non-gap
+                // read with the enqueue frontier at this instant (not a later one).
+                if exhausted && s.overflow.is_none() {
+                    let Some(seq) = s.drain_seq.checked_add(1) else {
+                        self.endpoint.counter_fault(&mut s, at);
+                        return false;
+                    };
+                    s.drain_seq = seq;
+                    s.drain = Some(crate::display::DrainFence {
+                        seq,
+                        at,
+                        frontier: s.frontier,
+                    });
                 }
                 if continuous
                     && !partial
@@ -1131,13 +1232,50 @@ impl Actor {
                 }
             }
             if self.closing || step.empty {
+                yielded_on_empty |= step.empty;
                 break;
+            }
+        }
+        // Count-exhaustion or time-budget exit (and any break) with buffered partial input.
+        if !yielded_on_empty && !self.closing {
+            let at = (self.pad.as_ref().unwrap().clock)();
+            if !self.finalize_partial(at) {
+                return false;
             }
         }
         if !self.closing && self.required.is_none() && exhausted {
             self.output_step(now);
         }
         false
+    }
+    /// AIDEV-NOTE: the ONE partial-exposure finalizer, run on EVERY normal read-cycle
+    /// yield (empty read, 128-count exhaustion, 5ms budget, Pending read). If an
+    /// incomplete frame is still buffered (and thus observable via `Shared.partial`),
+    /// advance the persistent hard generation ONCE per unresolved partial and invalidate
+    /// the drain fence; when the buffer is complete again, clear the latch. No Reset is
+    /// enqueued (default-off/timed policy unchanged). Returns false on counter exhaustion
+    /// (fail closed; caller stops this step).
+    fn finalize_partial(&mut self, at: Instant) -> bool {
+        let Some(pad) = self.pad.as_ref() else {
+            return true;
+        };
+        let partial = !pad.acc.trim().is_empty();
+        let mut s = self.endpoint.shared.lock().unwrap();
+        s.partial = partial;
+        if !partial {
+            self.partial_hard = false;
+            return true;
+        }
+        if self.partial_hard {
+            return true;
+        }
+        self.partial_hard = true;
+        s.drain = None;
+        if !s.hard() {
+            self.endpoint.counter_fault(&mut s, at);
+            return false;
+        }
+        true
     }
     fn next_id(&mut self, now: Instant) -> Option<i64> {
         match self
@@ -1412,6 +1550,11 @@ impl Actor {
                 s.capture = None;
                 s.quarantined |= s.held;
                 s.continuity = InputContinuity::Reset;
+                s.drain = None;
+                if !s.hard() {
+                    self.endpoint.counter_fault(&mut s, at);
+                    return;
+                }
             }
             s.observation.connectivity = Connectivity::Connected;
             diag::emit(

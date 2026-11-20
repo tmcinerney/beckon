@@ -135,6 +135,25 @@ pub struct InputBatch {
     pub liveness: Option<(TransportEpoch, Instant)>,
     /// Original host receipt of every actionable decoded down in this batch.
     pub downs: DownReceipts,
+    /// Same-lock owner status (epoch, persistent hard-fault generation, last coherent
+    /// drain fence). None = unavailable/contended: grants nothing, renews nothing.
+    pub owner: Option<OwnerStatus>,
+}
+
+/// AIDEV-NOTE: hold-grace recovery evidence. `drain` is the last NONPARTIAL exhausted,
+/// non-gap read: its own sequence, time and the enqueue frontier at that instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrainFence {
+    pub seq: u64,
+    pub at: Instant,
+    pub frontier: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerStatus {
+    pub epoch: TransportEpoch,
+    /// Advances on EVERY hard input/output fault; never on a soft timing gap.
+    pub hard_generation: u64,
+    pub drain: Option<DrainFence>,
 }
 
 /// Conservative per-batch receipt summary over ALL actionable decoded downs.
@@ -159,10 +178,7 @@ impl InputBatch {
         self.drained
             && !self.partial_frame
             && self.continuity == InputContinuity::Continuous
-            && !self
-                .events
-                .iter()
-                .any(|event| matches!(event, DeviceEvent::Reset { .. }))
+            && !self.events.iter().any(DeviceEvent::is_boundary)
             && self.raw_frames < budget.max_raw_frames
             && now < budget.deadline
     }

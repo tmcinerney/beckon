@@ -9,9 +9,9 @@ mod transport_tests;
 pub use runtime::{
     CaptureClaim, CaptureConsume, CaptureEvidence, CaptureId, CaptureReject, CaptureRequest,
     CaptureRequestOutcome, CaptureToken, Connectivity, DeviceInputBatch, DeviceObservation,
-    DiagnosticCode, DownReceipts, InputBatch, InputContinuity, InputPollBudget, InputPollMode,
-    LayerDescriptor, MemberDescriptor, ObservedLayer, ReconnectOutcome, Recovery, TransportEpoch,
-    TransportStart, TypedFailure,
+    DiagnosticCode, DownReceipts, DrainFence, InputBatch, InputContinuity, InputPollBudget,
+    InputPollMode, LayerDescriptor, MemberDescriptor, ObservedLayer, OwnerStatus, ReconnectOutcome,
+    Recovery, TransportEpoch, TransportStart, TypedFailure,
 };
 
 use anyhow::Result;
@@ -50,8 +50,28 @@ pub fn apply_channels(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceEvent {
-    Key { address: Address, pressed: bool },
-    Reset { device: String },
+    Key {
+        address: Address,
+        pressed: bool,
+    },
+    /// Hard/unknown boundary: every control on the device is reset.
+    Reset {
+        device: String,
+    },
+    /// AIDEV-NOTE: typed SOFT transport-timing gap (forward same-epoch empty-read gap
+    /// only), carrying the last pre-gap observation. Never derived from text or from
+    /// `connection_lost=false`. Only opted-in owned Chord Hold controls may be preserved;
+    /// everything else is reset exactly like `Reset`.
+    SoftReset {
+        device: String,
+        pre_gap: std::time::Instant,
+    },
+}
+impl DeviceEvent {
+    /// Any continuity boundary (hard or soft): never part of a trusted ordered prefix.
+    pub fn is_boundary(&self) -> bool {
+        matches!(self, Self::Reset { .. } | Self::SoftReset { .. })
+    }
 }
 
 /// Result of offering the current render plan to one display integration.

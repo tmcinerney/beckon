@@ -533,6 +533,8 @@ pub(super) struct Fake {
     pub(super) open_pending: Cell<bool>,
     pub(super) write_pending: Cell<bool>,
     pub(super) close_pending: Cell<bool>,
+    /// Native read not yet returned (actor_read Pending).
+    pub(super) read_pending: Cell<bool>,
     pub(super) short_write: Cell<bool>,
     pub(super) write_error: Cell<bool>,
     pub(super) auto_status: Cell<bool>,
@@ -555,6 +557,9 @@ impl Drop for Device {
 }
 impl ReportIo for Device {
     fn actor_read(&self, buf: &mut [u8]) -> Poll<Result<usize>> {
+        if self.0.read_pending.get() && self.0.reads.borrow().is_empty() {
+            return Poll::Pending;
+        }
         if self.0.invalid_read_length.get() {
             Poll::Ready(Ok(REPORT_SIZE + 1))
         } else {
@@ -682,6 +687,7 @@ impl Harness {
             open_pending: Cell::new(false),
             write_pending: Cell::new(false),
             close_pending: Cell::new(false),
+            read_pending: Cell::new(false),
             short_write: Cell::new(false),
             write_error: Cell::new(false),
             auto_status: Cell::new(true),
@@ -863,7 +869,9 @@ fn apply(engine: &mut crate::switches::Switches<Recorder>, batch: InputBatch, no
     for event in batch.events {
         match event {
             DeviceEvent::Key { address, pressed } => engine.event(&address, pressed, now).unwrap(),
-            DeviceEvent::Reset { device } => engine.reset_device(&device).unwrap(),
+            DeviceEvent::Reset { device } | DeviceEvent::SoftReset { device, .. } => {
+                engine.reset_device(&device).unwrap()
+            }
         }
     }
 }
@@ -1512,11 +1520,12 @@ fn creator_transport_continuity_gap_cancels_pending_and_requires_release_before_
         None,
         "two rapid empty reads cannot hide a >50ms sampling gap"
     );
+    // A forward empty-read gap is a typed SOFT boundary (still never a trusted prefix).
     assert!(
         h.poll()
             .events
             .iter()
-            .any(|e| matches!(e, DeviceEvent::Reset { .. }))
+            .any(|e| matches!(e, DeviceEvent::SoftReset { .. }))
     );
     feed(&h, json!({"m":"v.oai.hid","p":{"k":"AG16","act":0}}));
     h.step();

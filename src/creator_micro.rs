@@ -491,6 +491,11 @@ fn report_text(report: &[u8]) -> Option<&str> {
 }
 
 /// Pull the first balanced JSON object out of an accumulation buffer.
+#[cfg(test)]
+pub(crate) fn take_json_for_tests(acc: &mut String) -> Result<Option<Value>> {
+    take_json(acc)
+}
+
 fn take_json(acc: &mut String) -> Result<Option<Value>> {
     let Some(start) = acc.find('{') else {
         return Ok(None);
@@ -1339,11 +1344,13 @@ impl DisplaySink for CreatorMicroDisplay {
                 partial,
                 continuity,
                 liveness,
+                owner,
             } = endpoint.poll(budget.max_raw_frames.min(128));
             let mut batch = InputBatch {
                 partial_frame: partial,
                 continuity,
                 liveness,
+                owner,
                 ..Default::default()
             };
             if fault {
@@ -1394,8 +1401,16 @@ impl DisplaySink for CreatorMicroDisplay {
                         }
                         self.last_frame = None;
                         batch.continuity = InputContinuity::Lost;
-                        batch.events.push(DeviceEvent::Reset {
-                            device: self.device.id.clone(),
+                        // AIDEV-NOTE: soft only when the Actor typed it (forward timing
+                        // gap); every other frame-less record stays a hard Reset.
+                        batch.events.push(match record.soft_gap {
+                            Some(pre_gap) if !record.connection_lost => DeviceEvent::SoftReset {
+                                device: self.device.id.clone(),
+                                pre_gap,
+                            },
+                            _ => DeviceEvent::Reset {
+                                device: self.device.id.clone(),
+                            },
                         });
                     }
                 }
@@ -1403,10 +1418,7 @@ impl DisplaySink for CreatorMicroDisplay {
             batch.transport_epoch = self.transport_applied_epoch;
             batch.event_frontier = frontier;
             if batch.continuity != InputContinuity::Lost
-                && batch
-                    .events
-                    .iter()
-                    .any(|e| matches!(e, DeviceEvent::Reset { .. }))
+                && batch.events.iter().any(DeviceEvent::is_boundary)
             {
                 batch.continuity = InputContinuity::Reset;
             }
@@ -1459,11 +1471,7 @@ impl DisplaySink for CreatorMicroDisplay {
             }
         }
         batch.partial_frame = !self.pad.as_ref().unwrap().acc.trim().is_empty();
-        if batch
-            .events
-            .iter()
-            .any(|event| matches!(event, DeviceEvent::Reset { .. }))
-        {
+        if batch.events.iter().any(DeviceEvent::is_boundary) {
             batch.continuity = InputContinuity::Reset;
         }
         Ok(batch)
@@ -2732,7 +2740,9 @@ mod tests {
         }
         fn route<E: Emitter>(event: DeviceEvent, switches: &mut Switches<E>) {
             match event {
-                DeviceEvent::Reset { device } => switches.reset_device(&device).unwrap(),
+                DeviceEvent::Reset { device } | DeviceEvent::SoftReset { device, .. } => {
+                    switches.reset_device(&device).unwrap()
+                }
                 DeviceEvent::Key { address, pressed } => {
                     switches.event(&address, pressed, Instant::now()).unwrap()
                 }
