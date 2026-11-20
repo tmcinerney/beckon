@@ -215,6 +215,96 @@ pub(crate) fn outcome(
         }
     });
 }
+/// Grace-expiry evidence, emitted ONLY when an expiry attempts to release a protected
+/// Hold's owned output; carries the ownership-release outcome, not a posting claim. Three records, enqueued together or dropped together. Read-only: no value
+/// here is consulted by any control decision.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Expiry {
+    pub anchor: Instant,
+    pub deadline: Instant,
+    /// bits: 0 tainted, 1 no coherent drain, 2 drain not newer than anchor,
+    /// 3 drain frontier below episode boundary, 4 main not applied through drain,
+    /// 5 hard generation unknown/changed.
+    pub blocked: u16,
+    /// This control's ownership claim was released (output no longer down); false = the
+    /// up attempt failed, cleanup debt pending. Not a posted-up claim (shared chords).
+    pub ownership_released: bool,
+    pub hard_generation: Option<u64>,
+    pub drain: Option<(Instant, u64)>,
+}
+pub(crate) fn expiry(context: Context, e: Expiry) {
+    // A missed entry/return already invalidated this history inside `edit`.
+    edit(|sink, b, now| {
+        let j = &b.timing;
+        // Expiry runs inside the current turn, before its return, so `completed` is the
+        // previous turn; it is accepted only if it returned at/before the current entry.
+        let prev = match (j.completed, j.current_entry) {
+            (Some(t), Some(entry))
+                if t.id < j.current_id
+                    && t.entry.is_some()
+                    && t.returned.is_some_and(|r| r <= entry) =>
+            {
+                Some(t)
+            }
+            _ => None,
+        };
+        let rel = |at: Option<Instant>| us(sink.start, at);
+        let make = |code, value, flags, extra| Record {
+            code,
+            context,
+            flags,
+            value,
+            extra,
+            elapsed_us: us(sink.start, Some(now)).unwrap_or(0),
+        };
+        // A turn id is known only with its coherent entry; otherwise it is an explicit
+        // absence (flag bit clear, value 0 meaningless), never a numeric identity.
+        let current_entry = j.current_entry;
+        let current_id = current_entry.map(|_| j.current_id);
+        let records = [
+            make(
+                Code::ExpiryTurn,
+                current_id.unwrap_or(0),
+                u16::from(current_id.is_some()) | (u16::from(e.ownership_released) << 1),
+                [
+                    rel(current_entry),
+                    rel(prev.and_then(|t| t.entry)),
+                    rel(prev.and_then(|t| t.body)),
+                ],
+            ),
+            make(
+                Code::ExpiryEpisode,
+                prev.map_or(0, |t| t.id),
+                e.blocked | (u16::from(prev.is_some()) << 15),
+                [
+                    rel(prev.and_then(|t| t.returned)),
+                    rel(prev.and_then(|t| t.wake)),
+                    e.hard_generation,
+                ],
+            ),
+            make(
+                Code::ExpiryOwner,
+                e.drain.map_or(0, |d| d.1),
+                u16::from(e.drain.is_some()),
+                [
+                    rel(Some(e.anchor)),
+                    rel(Some(e.deadline)),
+                    rel(e.drain.map(|d| d.0)),
+                ],
+            ),
+        ];
+        if now.saturating_duration_since(b.window) >= Duration::from_secs(1) {
+            b.window = now;
+            b.count = 0;
+        }
+        if b.count + 3 > RATE || b.records.len() + 3 > CAPACITY {
+            sink.dropped.fetch_add(3, Ordering::Relaxed);
+            return;
+        }
+        b.count += 3;
+        b.records.extend(records);
+    });
+}
 fn us(start: Instant, at: Option<Instant>) -> Option<u64> {
     at.filter(|at| *at >= start)
         .map(|at| at.duration_since(start).as_micros().min(u64::MAX as u128) as u64)

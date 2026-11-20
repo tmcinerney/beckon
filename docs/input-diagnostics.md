@@ -175,6 +175,48 @@ single potentially stranded writer/FD, privacy and no-control-authority contract
 remain unchanged. Read this with cumulative drops and the complete start/end window,
 not as a standalone proof from an isolated timing line.
 
+## Hold-grace expiry timing (diagnostic only)
+
+Emitted **only** when an opted-in `hold_grace_ms` episode expires while that Hold
+control still owns posted output, i.e. the expiry actually ATTEMPTS the up
+(`expire_episode`). The outcome is read back after the attempt: `ExpiryTurn.flags`
+bit1 set = THIS control's ownership claim was released (its output is no longer
+down); clear = the up attempt was denied/failed and cleanup debt is pending. Bit1 is
+NOT a posted OS key-up: the system emitter reference-counts a chord shared by several
+owners, so releasing one claim posts nothing while another owner still holds it. Only
+an adjacent typed `PosterSuccess` with flags 0 proves a successful poster up call, and
+no record proves OS or application receipt (the existing `CleanupPending` record and debt retry apply;
+a later successful retry is not an expiry release and emits no group). Recovered
+episodes, physical releases, already-released controls, hard cleanup and default-off
+controls emit nothing.
+Three adjacent records share one emission `us` and context (epoch, one-based control
+ordinal); they are enqueued together or all dropped under the existing128/s and
+256-queue limits. A missing or reordered member makes the group inconclusive.
+Times use the Sink origin in microseconds; `None` is unknown, never zero.
+
+| Code | `value` | `flags` | Three `extra` fields, in order |
+| --- | --- | --- | --- |
+| `ExpiryTurn` | current State-turn id if bit0 | bit0 id known, bit1 ownership released | current entry, previous turn entry, previous turn body-end |
+| `ExpiryEpisode` | previous State-turn id if bit15 | bits0-5 blocked gates, bit15 previous known | previous return, previous requested wake, latest hard generation |
+| `ExpiryOwner` | latest drain frontier (if flag1) | 1 drain present | ORIGINAL episode anchor, its deadline, latest drain time |
+
+Blocked bits: 0 tainted, 1 no coherent drain, 2 drain not newer than anchor (or in
+the future), 3 drain frontier below the episode boundary, 4 main not applied through
+the drain frontier, 5 hard generation unknown/changed. They are a read-only
+snapshot at expiry time, not the reason recovery failed on any earlier turn.
+
+Turn ids are identities only when known: the current id requires a coherent current
+entry, the previous id requires a completed turn WITH its own entry that returned at
+or before the current entry. Otherwise the presence bit is clear, the `value` is not
+an id, and decoders yield `None`; adjacency may be inferred only from two known ids.
+`complete` means all three records are present, not that turn chronology is known.
+Expiry runs inside the current turn before its return; a missed journal edit clears
+the previous turn and its timestamps to `None`. `current entry - previous wake` large
+means the turn entered late relative to its requested wake (OS wake, other run-loop
+work or anything outside `State::step`); `previous body-end - previous entry` large
+means that turn's own body ran long. Neither identifies the cause inside that span.
+Turn ids, request sequences and physical frontiers are distinct identifiers.
+
 ## Future attended one-press proposal (not automatic authorization)
 
 1. Review/build the exact candidate and retain binary/source identities. Prepare

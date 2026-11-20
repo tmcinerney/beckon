@@ -300,3 +300,221 @@ fn admission_timing_c2_all_hooks_off_or_expired_do_not_clock_lock_or_allocate() 
     assert!(capture.records().is_empty());
     TEST_NOW.with(|t| t.set(None));
 }
+
+fn expiry_at(at: Instant) -> Expiry {
+    Expiry {
+        anchor: at + Duration::from_millis(1),
+        deadline: at + Duration::from_millis(251),
+        blocked: 0b10010,
+        ownership_released: true,
+        hard_generation: Some(2),
+        drain: None,
+    }
+}
+
+#[test]
+fn expiry_timing_group_is_atomic_bounded_and_unknown_is_none_not_zero() {
+    for full_queue in [false, true] {
+        let capture = Capture::start();
+        let at = capture.sink.start;
+        TEST_NOW.with(|t| t.set(Some(at)));
+        {
+            let mut b = capture.sink.buffer.lock().unwrap();
+            if full_queue {
+                let r = Record {
+                    code: Code::ActorKey,
+                    context: Context::default(),
+                    flags: 0,
+                    value: 0,
+                    elapsed_us: 0,
+                    extra: [None; 3],
+                };
+                b.records.extend(std::iter::repeat_n(r, CAPACITY - 2));
+            } else {
+                b.count = RATE - 2;
+            }
+        }
+        let before = capture.sink.buffer.lock().unwrap().records.len();
+        expiry(Context::default(), expiry_at(at));
+        assert_eq!(
+            capture.sink.buffer.lock().unwrap().records.len(),
+            before,
+            "all-or-drop"
+        );
+        assert_eq!(capture.dropped(), 3);
+        TEST_NOW.with(|t| t.set(None));
+    }
+    // No completed turn yet: previous-turn fields are explicit None, never zero.
+    let capture = Capture::start();
+    let at = capture.sink.start;
+    TEST_NOW.with(|t| t.set(Some(at)));
+    turn_entry(at + Duration::from_millis(3));
+    expiry(Context::default(), expiry_at(at));
+    let g = crate::input_diagnostics::decode_expiry(&capture.records());
+    assert_eq!(g.len(), 1);
+    assert!(g[0].complete);
+    assert_eq!(g[0].current_entry, Some(3000));
+    assert_eq!(
+        (
+            g[0].previous_entry,
+            g[0].previous_body_end,
+            g[0].previous_wake
+        ),
+        (None, None, None)
+    );
+    assert_eq!((g[0].anchor, g[0].deadline), (Some(1000), Some(251_000)));
+    assert_eq!(g[0].drain_frontier, None);
+    // Contention: a missed entry invalidates turn history; expiry cannot attribute it.
+    turn_return(at + Duration::from_millis(4), at + Duration::from_millis(9));
+    capture.with_blocked_writer(|| turn_entry(at + Duration::from_millis(20)));
+    expiry(Context::default(), expiry_at(at));
+    let g = crate::input_diagnostics::decode_expiry(&capture.records());
+    assert_eq!(g.len(), 1);
+    assert_eq!(
+        (g[0].current_entry, g[0].previous_entry, g[0].previous_wake),
+        (None, None, None)
+    );
+    assert_eq!(capture.dropped(), 1);
+    TEST_NOW.with(|t| t.set(None));
+}
+
+#[test]
+fn expiry_timing_previous_turn_is_coherent_across_the_current_entry() {
+    let capture = Capture::start();
+    let at = capture.sink.start;
+    let ms = Duration::from_millis;
+    TEST_NOW.with(|t| t.set(Some(at)));
+    turn_entry(at + ms(10));
+    body_end(at + ms(11));
+    turn_return(at + ms(12), at + ms(15));
+    turn_entry(at + ms(300)); // late entry: current turn has not returned yet
+    expiry(Context::default(), expiry_at(at));
+    let g = crate::input_diagnostics::decode_expiry(&capture.records())[0];
+    assert_eq!(g.previous_turn.map(|p| p + 1), g.current_turn);
+    assert!(g.current_turn.is_some());
+    assert_eq!(
+        (
+            g.previous_entry,
+            g.previous_body_end,
+            g.previous_return,
+            g.previous_wake,
+            g.current_entry
+        ),
+        (
+            Some(10_000),
+            Some(11_000),
+            Some(12_000),
+            Some(15_000),
+            Some(300_000)
+        )
+    );
+    TEST_NOW.with(|t| t.set(None));
+}
+
+#[test]
+fn expiry_timing_written_lines_decode_and_partial_groups_are_inconclusive() {
+    let capture = Capture::start();
+    let at = capture.sink.start;
+    TEST_NOW.with(|t| t.set(Some(at)));
+    turn_entry(at + Duration::from_millis(2));
+    expiry(
+        Context {
+            control: 3,
+            ..Default::default()
+        },
+        expiry_at(at),
+    );
+    let records = capture.records();
+    let mut out = Vec::new();
+    for r in &records {
+        crate::input_diagnostics::write_record_for_tests(&mut out, *r).unwrap();
+    }
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("beckon-input-v1 us=") && lines[0].contains(" code=ExpiryTurn "));
+    assert!(lines[1].contains(" code=ExpiryEpisode ") && lines[1].contains(" flags=18 "));
+    assert!(
+        lines[2].contains(" code=ExpiryOwner ")
+            && lines[2].ends_with("extra=[Some(1000), Some(251000), None]")
+    );
+    let partial = crate::input_diagnostics::decode_expiry(&records[..2]);
+    assert!(partial.iter().all(|g| !g.complete) && !partial.is_empty());
+    TEST_NOW.with(|t| t.set(None));
+}
+
+#[test]
+fn expiry_timing_off_or_expired_does_not_clock_lock_or_emit() {
+    let at = Instant::now();
+    let reads = TEST_CLOCK_READS.with(Cell::get);
+    expiry(Context::default(), expiry_at(at));
+    assert_eq!(TEST_CLOCK_READS.with(Cell::get), reads);
+    let capture = Capture::start();
+    TEST_NOW.with(|t| t.set(Some(capture.sink.start + LIFETIME)));
+    capture.with_blocked_writer(|| expiry(Context::default(), expiry_at(at)));
+    assert_eq!(capture.dropped(), 0);
+    assert!(capture.records().is_empty());
+    TEST_NOW.with(|t| t.set(None));
+}
+
+// Review fix 2: unknown turn identities are None on the wire and in the decoder; only known
+// coherent ids may be adjacent.
+fn one(capture: &Capture) -> crate::input_diagnostics::ExpiryTiming {
+    let g = crate::input_diagnostics::decode_expiry(&capture.records());
+    assert_eq!(g.len(), 1, "{g:?}");
+    assert!(g[0].complete);
+    g[0]
+}
+
+#[test]
+fn expiry_review_unknown_turn_identities_are_none_not_numbers() {
+    let ms = Duration::from_millis;
+    // (a) no previous turn: current known, previous None.
+    let capture = Capture::start();
+    let at = capture.sink.start;
+    TEST_NOW.with(|t| t.set(Some(at)));
+    turn_entry(at + ms(1));
+    expiry(Context::default(), expiry_at(at));
+    let g = one(&capture);
+    assert!(g.current_turn.is_some());
+    assert_eq!(g.previous_turn, None);
+    // (b) missed entry immediately before expiry: neither id nor chronology is known.
+    turn_return(at + ms(2), at + ms(5));
+    capture.with_blocked_writer(|| turn_entry(at + ms(10)));
+    expiry(Context::default(), expiry_at(at));
+    let g = one(&capture);
+    assert_eq!(
+        (g.current_turn, g.previous_turn, g.current_entry),
+        (None, None, None)
+    );
+    // (c) missed entry, then body_end/turn_return of that entry-less turn, then a fresh entry:
+    // the reconstructed entry-less turn must not become a known previous turn.
+    body_end(at + ms(11));
+    turn_return(at + ms(12), at + ms(15));
+    turn_entry(at + ms(20));
+    expiry(Context::default(), expiry_at(at));
+    let g = one(&capture);
+    assert!(g.current_turn.is_some());
+    assert_eq!(g.previous_turn, None, "{g:?}");
+    assert_eq!((g.previous_entry, g.previous_wake), (None, None));
+    // (d) missed return edit: next entry has no coherent previous turn.
+    turn_return(at + ms(21), at + ms(25)); // completes the fresh turn normally
+    turn_entry(at + ms(30));
+    capture.with_blocked_writer(|| turn_return(at + ms(31), at + ms(35)));
+    turn_entry(at + ms(40));
+    expiry(Context::default(), expiry_at(at));
+    let g = one(&capture);
+    assert!(g.current_turn.is_some());
+    assert_eq!(g.previous_turn, None, "{g:?}");
+    // Known coherent control: adjacent ids.
+    turn_return(at + ms(41), at + ms(45));
+    turn_entry(at + ms(50));
+    expiry(Context::default(), expiry_at(at));
+    let g = one(&capture);
+    assert_eq!(g.previous_turn.map(|p| p + 1), g.current_turn);
+    assert_eq!(
+        (g.previous_entry, g.current_entry),
+        (Some(40_000), Some(50_000))
+    );
+    TEST_NOW.with(|t| t.set(None));
+}

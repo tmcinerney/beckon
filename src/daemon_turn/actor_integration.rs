@@ -2031,3 +2031,511 @@ fn sustained_mic_grace_partial_exit_controls_and_denied_up_retry() {
     assert!(rig.engine.output_down(), "still owned");
     stop_owner(&mut rig);
 }
+
+// AIDEV-NOTE: clustered-gap replay (test-only, offline; reports/sustained-mic-clustered-gap-replay.md).
+// Retained PID18421 hold 2, relative to the physical down at 65.482s: owner EmptyReadGaps
+// (pre-gap empty -> gap end, ms) 704->754 (50), 818->895 (77), 911->1060 (149), 1076->1134
+// (58); live posted up at +1136 (66.618), physical up at +3384. Main cadence during the
+// cluster is NOT recorded, so several plausible schedules are modelled, never one "exact" one.
+// Logged values are truncated whole ms (as_millis), so each true gap is value..value+1 ms;
+// pre-gap times are modelled 1ms earlier so every logged gap is strictly > 50ms here.
+const HOLD2_GAPS: [(u64, u64); 4] = [(703, 754), (817, 895), (910, 1060), (1075, 1134)];
+const REPLAY_ZERO: u64 = 1000;
+
+#[derive(Clone, Copy, Debug)]
+enum MainSchedule {
+    /// Owner thread stalls; main keeps its loop at `cadence` ms (owner-only stalls).
+    OwnerOnly(u64),
+    /// Owner and main both stall for each gap (process-wide), main `cadence` otherwise.
+    ProcessWide(u64),
+    /// Main itself is not scheduled from the first gap's pre-gap time until `until` (rel ms),
+    /// owner gaps as logged.
+    MainStalled { cadence: u64, until: u64 },
+    /// Main not scheduled in (from, until) rel ms; owner gaps as logged.
+    MainPaused { cadence: u64, from: u64, until: u64 },
+    /// One main turn ENTERS at `at` but its body (after service/feedback) runs until
+    /// `until`; the owner keeps running meanwhile. Normal cadence otherwise.
+    MainBody { cadence: u64, at: u64, until: u64 },
+}
+
+#[derive(Debug, Default)]
+struct ReplayTrace {
+    /// (rel ms, chord down?) for every post.
+    posts: Vec<(u64, bool)>,
+    /// (rel ms, event) controller episode transitions observed after each main turn.
+    episodes: Vec<(i64, String)>,
+    red_lost_at: Option<u64>,
+    main_turns_in_cluster: usize,
+}
+
+fn rel(start: Instant, at: Instant) -> i64 {
+    if at >= start {
+        (at - start).as_millis() as i64 - REPLAY_ZERO as i64
+    } else {
+        -((start - at).as_millis() as i64) - REPLAY_ZERO as i64
+    }
+}
+
+/// Replays `gaps` during one opted-in G=250 hold of the real mic; physical up at `up` rel ms.
+fn clustered_gap_replay(gaps: &[(u64, u64)], schedule: MainSchedule, up: u64) -> ReplayTrace {
+    clustered_gap_replay_at(Instant::now(), gaps, schedule, up)
+}
+/// Same State turn order and timing-journal hooks as `State::step_with_clock`: entry,
+/// service, feedback, body end, capture request, wake calculation, return.
+fn journal_turn_begin(rig: &mut Rig) -> TurnOutcome {
+    let now = rig.clock.now();
+    diag::timing::turn_entry(now);
+    let result = rig.turns.service_transports(
+        &mut rig.engine,
+        &mut rig.displays,
+        vec![],
+        InputPollBudget {
+            deadline: now + ms(5),
+            max_raw_frames: 128,
+        },
+        || now,
+        false,
+    );
+    rig.displays
+        .publish_feedback(&rig.plan, &rig.engine.treatments());
+    result
+}
+fn journal_turn_end(rig: &mut Rig) -> Instant {
+    let now = rig.clock.now();
+    diag::timing::body_end(now);
+    rig.turns
+        .request_captures(&mut rig.engine, &mut rig.displays, now);
+    let wake = rig
+        .engine
+        .next_deadline()
+        .into_iter()
+        .chain(rig.turns.next_capture_wake())
+        .min()
+        .map_or(now + ms(10), |at| at.min(now + ms(10)))
+        .max(now);
+    diag::timing::turn_return(now, wake);
+    wake
+}
+fn clustered_gap_replay_at(
+    start: Instant,
+    gaps: &[(u64, u64)],
+    schedule: MainSchedule,
+    up: u64,
+) -> ReplayTrace {
+    let mic: crate::device::Address = "creator-micro:rex/16".to_string().try_into().unwrap();
+    let mut rig = rex_input_rig_with_config(start, grace_config(Some(250)));
+    rig.start();
+    for tick in 0..REPLAY_ZERO {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.push_key(16, true);
+    rig.owner.push_key(17, true);
+    let mut trace = ReplayTrace::default();
+    let mut last_episode: Option<(i64, Vec<i64>, bool)> = None;
+    let mut seen_calls = 0;
+    let (first_pre, last_end) = (gaps[0].0, gaps[gaps.len() - 1].1);
+    let mut body_open = false;
+    for r in 0..=up + 60 {
+        let tick = REPLAY_ZERO + r;
+        rig.clock.set(start + ms(tick));
+        if r == up {
+            rig.owner.push_key(16, false);
+            rig.owner.push_key(17, false);
+        }
+        let in_owner_gap = gaps.iter().any(|(pre, end)| r > *pre && r < *end);
+        let main_runs = match schedule {
+            MainSchedule::OwnerOnly(c) => r.is_multiple_of(c),
+            MainSchedule::ProcessWide(c) => !in_owner_gap && r.is_multiple_of(c),
+            MainSchedule::MainStalled { cadence, until } => {
+                !(r > first_pre && r < until) && (r.is_multiple_of(cadence) || r == until)
+            }
+            MainSchedule::MainPaused {
+                cadence,
+                from,
+                until,
+            } => !(r > from && r < until) && (r.is_multiple_of(cadence) || r == until),
+            MainSchedule::MainBody { cadence, at, until } => {
+                !(r > at && r <= until) && (r.is_multiple_of(cadence) || r == until + 1)
+            }
+        };
+        if !in_owner_gap {
+            rig.owner.step();
+        }
+        if let MainSchedule::MainBody { until, .. } = schedule
+            && r == until
+            && body_open
+        {
+            journal_turn_end(&mut rig);
+            body_open = false;
+        }
+        if !main_runs {
+            continue;
+        }
+        let outcome = journal_turn_begin(&mut rig);
+        if matches!(schedule, MainSchedule::MainBody { at, .. } if r == at) {
+            body_open = true;
+        } else {
+            journal_turn_end(&mut rig);
+        }
+        if std::env::var_os("BECKON_REPLAY_VERBOSE").is_some()
+            && r >= first_pre
+            && r <= last_end + 40
+        {
+            println!(
+                "[turn] +{r} live={:?} episode={:?} processed={:?} drain={:?} hard_base={:?} hard_seen={:?} failures={:?} input_failures={:?}",
+                rig.turns.live.get("creator-micro").map(|a| rel(start, *a)),
+                rig.turns.episodes.get("creator-micro").map(|e| (
+                    rel(start, e.anchor),
+                    e.boundary,
+                    e.tainted
+                )),
+                rig.turns.processed.get("creator-micro"),
+                rig.turns.drains.get("creator-micro").map(|d| (
+                    d.seq,
+                    rel(start, d.at),
+                    d.frontier
+                )),
+                rig.turns.hard_base.get("creator-micro"),
+                rig.turns.hard_seen.get("creator-micro"),
+                outcome.control_failures.len(),
+                outcome.input_failures.len(),
+            );
+        }
+        if r >= first_pre && r <= last_end + 5 {
+            trace.main_turns_in_cluster += 1;
+        }
+        for (_, down) in rig.calls.borrow().iter().skip(seen_calls) {
+            trace.posts.push((r, *down));
+        }
+        seen_calls = rig.calls.borrow().len();
+        let now_episode = rig.turns.episodes.get("creator-micro").map(|e| {
+            (
+                rel(start, e.anchor),
+                e.deadlines
+                    .values()
+                    .map(|d| rel(start, *d))
+                    .collect::<Vec<_>>(),
+                e.tainted,
+            )
+        });
+        if now_episode != last_episode {
+            let event = match (&last_episode, &now_episode) {
+                (None, Some((a, d, t))) => format!("start anchor={a} deadlines={d:?} tainted={t}"),
+                (Some(_), None) => {
+                    let released = trace.posts.last().is_some_and(|(at, d)| *at == r && !*d);
+                    if released {
+                        "end: expiry/cleanup (up posted)".into()
+                    } else {
+                        "end: recovery".into()
+                    }
+                }
+                (Some(_), Some((a, d, t))) => {
+                    format!("changed anchor={a} deadlines={d:?} tainted={t}")
+                }
+                (None, None) => unreachable!(),
+            };
+            trace.episodes.push((r as i64, event));
+            last_episode = now_episode;
+        }
+        if r < up
+            && rig.downs() > 0
+            && trace.red_lost_at.is_none()
+            && !rig.engine.treatments().contains_key(&mic)
+        {
+            trace.red_lost_at = Some(r);
+        }
+    }
+    stop_owner(&mut rig);
+    trace
+}
+
+/// Every post as (rel ms, down?), plus whether the first up came before the physical up.
+fn replay_posts(gaps: &[(u64, u64)], schedule: MainSchedule) -> (Vec<(u64, bool)>, Option<u64>) {
+    let t = clustered_gap_replay(gaps, schedule, HOLD2_UP);
+    if std::env::var_os("BECKON_REPLAY_VERBOSE").is_some() {
+        println!(
+            "[replay] {schedule:?} gaps={gaps:?} posts={:?} red_lost_at={:?} episodes={:?}",
+            t.posts, t.red_lost_at, t.episodes
+        );
+    }
+    let early = t
+        .posts
+        .iter()
+        .find(|(at, d)| !*d && *at < HOLD2_UP)
+        .map(|(at, _)| *at);
+    (t.posts, early.or(t.red_lost_at))
+}
+const HOLD2_UP: u64 = 3384;
+
+// AIDEV-NOTE: intentional RED under the CURRENT reviewed policy (ignored so the suite stays
+// green; run with --ignored). Exact retained hold-2 owner gaps with main NOT scheduled from
+// the end of gap 2 (+895) until +1136 (= live 66.618). The episode anchored at gap 2's pre-gap
+// (+817, deadline +1067) expires on the first main turn: chord-up at +1136 while still held.
+// This is the 250ms policy boundary acting on a >250ms main+owner stall, not an unreviewed bug.
+#[test]
+#[ignore = "intentional RED: current 250ms anchored-grace policy boundary (hold-2 replay)"]
+fn clustered_gap_replay_red_hold2_main_stalled_through_cluster_keeps_hold() {
+    let (posts, early) = replay_posts(
+        &HOLD2_GAPS,
+        MainSchedule::MainPaused {
+            cadence: 5,
+            from: 895,
+            until: 1136,
+        },
+    );
+    assert_eq!(
+        early, None,
+        "held mic must not post an up before the physical release: {posts:?}"
+    );
+}
+
+// Controls (green): the SAME owner gap chronology with main scheduled normally, or with main
+// stalling only during each owner gap, recovers between gaps and keeps the hold; shorter
+// bursts seen on holds 1/3/5 survive even with main stalled across the whole burst.
+#[test]
+fn clustered_gap_replay_controls_keep_hold_until_physical_release() {
+    type Case = (&'static str, Vec<(u64, u64)>, MainSchedule);
+    let cases: Vec<Case> = vec![
+        (
+            "hold-2 gaps, owner-only, main 5ms",
+            HOLD2_GAPS.to_vec(),
+            MainSchedule::OwnerOnly(5),
+        ),
+        (
+            "hold-2 gaps, owner-only, main 10ms",
+            HOLD2_GAPS.to_vec(),
+            MainSchedule::OwnerOnly(10),
+        ),
+        (
+            "hold-2 gaps, process-wide per gap, main 5ms",
+            HOLD2_GAPS.to_vec(),
+            MainSchedule::ProcessWide(5),
+        ),
+        (
+            "hold-2 gaps, process-wide per gap, main 10ms",
+            HOLD2_GAPS.to_vec(),
+            MainSchedule::ProcessWide(10),
+        ),
+        (
+            "hold-2 gaps, main paused only from +900",
+            HOLD2_GAPS.to_vec(),
+            MainSchedule::MainPaused {
+                cadence: 5,
+                from: 900,
+                until: 1136,
+            },
+        ),
+        (
+            "hold-1 159ms burst, main stalled across it",
+            vec![(703, 782), (800, 863)],
+            MainSchedule::MainStalled {
+                cadence: 5,
+                until: 865,
+            },
+        ),
+        (
+            "single 149ms gap, main stalled across it",
+            vec![(910, 1060)],
+            MainSchedule::MainStalled {
+                cadence: 5,
+                until: 1062,
+            },
+        ),
+    ];
+    for (case, gaps, schedule) in cases {
+        let (posts, early) = replay_posts(&gaps, schedule);
+        assert_eq!(early, None, "{case}: {posts:?}");
+        assert_eq!(
+            posts.iter().filter(|(_, d)| *d).count(),
+            1,
+            "{case}: one down"
+        );
+        assert!(
+            posts.last().is_some_and(|(at, d)| !*d && *at >= HOLD2_UP),
+            "{case}: up after physical: {posts:?}"
+        );
+    }
+}
+
+// Policy guard (green): one continuous >250ms owner silence with main running releases at
+// anchor+250 exactly once and never reasserts while held (the bounded-safety contract).
+#[test]
+fn clustered_gap_replay_guard_single_long_silence_releases_once() {
+    let (posts, early) = replay_posts(&[(703, 1134)], MainSchedule::OwnerOnly(5));
+    assert!(
+        early.is_some_and(|at| (953..=960).contains(&at)),
+        "{posts:?}"
+    );
+    assert_eq!(
+        posts.iter().filter(|(_, d)| *d).count(),
+        1,
+        "no reassert: {posts:?}"
+    );
+}
+
+// Diagnostic sweep (ignored; prints only): first up per main schedule over the exact hold-2
+// gaps. Run with --ignored --nocapture.
+#[test]
+#[ignore = "diagnostic sweep, prints only"]
+fn clustered_gap_replay_schedule_sweep() {
+    let up = |s| replay_posts(&HOLD2_GAPS, s).1;
+    let stalled: Vec<_> = [
+        900u64, 950, 951, 952, 953, 955, 960, 1000, 1040, 1059, 1060, 1100, 1136,
+    ]
+    .into_iter()
+    .map(|u| {
+        (
+            u,
+            up(MainSchedule::MainStalled {
+                cadence: 5,
+                until: u,
+            }),
+        )
+    })
+    .collect();
+    println!("[sweep] main unscheduled from first pre-gap +703 until U: {stalled:?}");
+    let paused: Vec<_> = [600u64, 703, 754, 817, 860, 895, 896, 900, 910, 1000]
+        .into_iter()
+        .map(|f| {
+            (
+                f,
+                up(MainSchedule::MainPaused {
+                    cadence: 5,
+                    from: f,
+                    until: 1136,
+                }),
+            )
+        })
+        .collect();
+    println!("[sweep] main unscheduled from F until +1136: {paused:?}");
+    let cadence: Vec<_> = [5u64, 10, 15, 20, 25, 30, 40, 50, 60, 100]
+        .into_iter()
+        .map(|c| {
+            (
+                c,
+                up(MainSchedule::OwnerOnly(c)),
+                up(MainSchedule::ProcessWide(c)),
+            )
+        })
+        .collect();
+    println!("[sweep] main cadence C (owner-only, process-wide): {cadence:?}");
+}
+
+// AIDEV-NOTE: expiry-timing diagnostic (reports/sustained-mic-expiry-timing-diagnostics.md).
+// Real Actor replay with the State turn hooks; asserts the ONE typed expiry group decoded
+// from the actual write path. Times are relative ms to the press (REPLAY_ZERO).
+fn expiry_capture(schedule: MainSchedule) -> (Vec<(u64, bool)>, Vec<diag::ExpiryTiming>, u64) {
+    let capture = diag::Capture::start();
+    let t = clustered_gap_replay_at(capture.origin(), &HOLD2_GAPS, schedule, HOLD2_UP);
+    let groups = diag::decode_expiry(&capture.records());
+    (t.posts, groups, capture.dropped())
+}
+fn rel_us(us: Option<u64>) -> Option<i64> {
+    us.map(|us| (us / 1000) as i64 - REPLAY_ZERO as i64)
+}
+
+#[test]
+fn expiry_timing_late_entry_records_original_anchor_deadline_and_previous_turn() {
+    let (posts, groups, dropped) = expiry_capture(MainSchedule::MainPaused {
+        cadence: 5,
+        from: 895,
+        until: 1136,
+    });
+    assert_eq!(
+        posts,
+        [(5, true), (1136, false)],
+        "unchanged expiry behaviour"
+    );
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        groups.len(),
+        1,
+        "exactly one group, only on the actual release"
+    );
+    let g = &groups[0];
+    assert!(g.complete, "{g:?}");
+    assert_eq!(rel_us(g.current_entry), Some(1136));
+    assert_eq!(
+        rel_us(g.anchor),
+        Some(817),
+        "original anchor, not expiry time"
+    );
+    assert_eq!(rel_us(g.deadline), Some(1067));
+    let prev_entry = rel_us(g.previous_entry).unwrap();
+    let wake = rel_us(g.previous_wake).unwrap();
+    assert!((890..=895).contains(&prev_entry), "{g:?}");
+    assert!(wake <= 905, "{g:?}");
+    assert!(
+        g.current_entry.unwrap() - g.previous_wake.unwrap() >= 230_000,
+        "late entry"
+    );
+    assert!(
+        g.previous_body_end.unwrap() - g.previous_entry.unwrap() < 5_000,
+        "short body"
+    );
+    assert!(g.current_turn.is_some(), "{g:?}");
+    assert_eq!(
+        g.previous_turn.map(|p| p + 1),
+        g.current_turn,
+        "adjacent turn ids"
+    );
+    assert_eq!(
+        (g.ownership_released, g.cleanup_pending),
+        (Some(true), false)
+    );
+    assert!(
+        g.recovery_blocked != 0,
+        "a recovery gate is reported as blocked: {g:?}"
+    );
+}
+
+#[test]
+fn expiry_timing_long_body_is_distinguished_from_late_entry() {
+    // Turn enters at +895 (episode open, anchor 817) and its body runs to +1136.
+    let (posts, groups, _) = expiry_capture(MainSchedule::MainBody {
+        cadence: 5,
+        at: 895,
+        until: 1136,
+    });
+    assert!(posts.iter().any(|(_, d)| !*d), "{posts:?}");
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    let g = &groups[0];
+    assert!(g.complete);
+    let body = g.previous_body_end.unwrap() - g.previous_entry.unwrap();
+    // Entry may precede the long turn's requested wake (negative lateness = not late).
+    let late = g
+        .current_entry
+        .unwrap()
+        .saturating_sub(g.previous_wake.unwrap());
+    println!("[expiry-long-body] {g:?}");
+    assert_eq!(
+        rel_us(g.previous_entry),
+        Some(895),
+        "the long turn itself is previous"
+    );
+    assert_eq!(rel_us(g.anchor), Some(817));
+    assert_eq!(rel_us(g.deadline), Some(1067));
+    assert!(body >= 230_000, "long body: {g:?}");
+    assert!(
+        late < 10_000,
+        "entry was not late relative to its wake: {g:?}"
+    );
+}
+
+#[test]
+fn expiry_timing_recovery_and_disabled_emit_nothing_and_never_change_behaviour() {
+    let (posts, groups, _) = expiry_capture(MainSchedule::OwnerOnly(5));
+    assert_eq!(posts, [(5, true), (HOLD2_UP + 1, false)]);
+    assert!(groups.is_empty(), "recovered episodes emit nothing");
+    // Diagnostics off: identical behaviour for the expiring schedule.
+    let off = clustered_gap_replay(
+        &HOLD2_GAPS,
+        MainSchedule::MainPaused {
+            cadence: 5,
+            from: 895,
+            until: 1136,
+        },
+        HOLD2_UP,
+    );
+    assert_eq!(off.posts, [(5, true), (1136, false)]);
+}

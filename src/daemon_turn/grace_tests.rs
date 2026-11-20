@@ -142,7 +142,7 @@ fn config(g1: Option<u64>, g2: Option<u64>) -> String {
         grace(g2)
     )
 }
-struct Rig {
+struct Rig<E: Emitter = Recorder> {
     start: Instant,
     at: Rc<Cell<Instant>>,
     queue: Rc<RefCell<VecDeque<Poll>>>,
@@ -150,7 +150,7 @@ struct Rig {
     epoch: Rc<Cell<TransportEpoch>>,
     displays: DisplaySet,
     turns: TurnController,
-    engine: Switches<Recorder>,
+    engine: Switches<E>,
     calls: Rc<RefCell<Vec<(String, bool)>>>,
     deny_up: Rc<Cell<u32>>,
     activations: usize,
@@ -160,6 +160,23 @@ impl Rig {
         Self::with_config(&config(g1, g2))
     }
     fn with_config(text: &str) -> Self {
+        let calls = Rc::new(RefCell::new(vec![]));
+        let deny_up = Rc::new(Cell::new(0));
+        Rig::with_emitter(
+            text,
+            Recorder(calls.clone(), deny_up.clone()),
+            calls,
+            deny_up,
+        )
+    }
+}
+impl<E: Emitter> Rig<E> {
+    fn with_emitter(
+        text: &str,
+        emitter: E,
+        calls: Rc<RefCell<Vec<(String, bool)>>>,
+        deny_up: Rc<Cell<u32>>,
+    ) -> Self {
         let cfg = DeviceConfig {
             id: "pad".into(),
             path: "pad.toml".into(),
@@ -178,8 +195,6 @@ impl Rig {
             fence_skew_ms: None,
         }));
         let epoch = Rc::new(Cell::new(EPOCH));
-        let calls = Rc::new(RefCell::new(vec![]));
-        let deny_up = Rc::new(Cell::new(0));
         let mut rig = Self {
             start,
             displays: DisplaySet::new(vec![Box::new(Script {
@@ -194,7 +209,7 @@ impl Rig {
             owner,
             epoch,
             turns: TurnController::new(std::slice::from_ref(&cfg)),
-            engine: Switches::new(&[cfg], Recorder(calls.clone(), deny_up.clone())).unwrap(),
+            engine: Switches::new(&[cfg], emitter).unwrap(),
             calls,
             deny_up,
             activations: 0,
@@ -289,7 +304,7 @@ const PLAIN: &str = "code: 99,";
 
 /// Stall `len` ms after `at` with nothing serviced, then the owner reports a typed soft
 /// gap anchored at its last pre-gap observation `at`.
-fn stall_with_soft_gap(rig: &mut Rig, at: u64, len: u64) {
+fn stall_with_soft_gap<E: Emitter>(rig: &mut Rig<E>, at: u64, len: u64) {
     rig.soft(at, vec![]);
     rig.turn(at + len);
 }
@@ -919,4 +934,248 @@ fn grace_gate_single_bad_fence_on_episode_start_poisons_recovery() {
         rig.run(355, 700);
         assert_eq!(rig.posts(MIC), [true, false], "{case}: no replay");
     }
+}
+
+// AIDEV-NOTE: expiry-timing review fix 1 (reports/sustained-mic-expiry-timing-code-review.md).
+// The real controller expiry path with the emitter denying (then allowing) the up: the
+// expiry group must state the ACTUAL release outcome, never present a failed attempt as
+// a posted up. Posting/debt behaviour is asserted identical with diagnostics on/off.
+fn expiry_groups(capture: &diag::Capture) -> Vec<diag::ExpiryTiming> {
+    diag::decode_expiry(&capture.records())
+}
+fn expire_mic(rig: &mut Rig, deny: u32) {
+    rig.press(&[16, 17], 10);
+    rig.run(15, 100);
+    rig.set(|o| o.healthy = false);
+    stall_with_soft_gap(rig, 100, 60);
+    rig.deny_up.set(deny);
+    rig.turn(350);
+}
+
+#[test]
+fn expiry_review_denied_up_is_cleanup_pending_and_retry_success_is_not_an_expiry_release() {
+    let mut behaviour = vec![];
+    for enabled in [true, false] {
+        let capture = enabled.then(diag::Capture::start);
+        let mut rig = Rig::new(Some(250), None);
+        expire_mic(&mut rig, u32::MAX);
+        assert!(rig.engine.output_down(), "denied up keeps debt");
+        if let Some(c) = &capture {
+            let g = expiry_groups(c);
+            assert_eq!(g.len(), 1, "{g:?}");
+            assert!(g[0].complete);
+            assert_eq!(
+                g[0].ownership_released,
+                Some(false),
+                "a denied up is not a release: {g:?}"
+            );
+            assert!(g[0].cleanup_pending, "{g:?}");
+        }
+        rig.deny_up.set(0);
+        rig.turn(355);
+        assert!(!rig.engine.output_down(), "existing debt retry clears it");
+        if let Some(c) = &capture {
+            assert!(
+                expiry_groups(c).is_empty(),
+                "the later debt retry is not an expiry release"
+            );
+        }
+        rig.set(|o| o.healthy = true);
+        rig.run(360, 600);
+        behaviour.push((rig.posts(MIC), rig.engine.output_down()));
+    }
+    assert_eq!(
+        behaviour[0], behaviour[1],
+        "diagnostics never alter posting/debt"
+    );
+    assert_eq!(behaviour[0].0, [true, false]);
+}
+
+#[test]
+fn expiry_review_successful_up_is_released_and_already_released_expiry_emits_nothing() {
+    let capture = diag::Capture::start();
+    let mut rig = Rig::new(Some(250), None);
+    expire_mic(&mut rig, 0);
+    assert_eq!(rig.posts(MIC), [true, false]);
+    let g = expiry_groups(&capture);
+    assert_eq!(g.len(), 1);
+    assert_eq!(
+        (g[0].ownership_released, g[0].cleanup_pending),
+        (Some(true), false)
+    );
+    drop(capture);
+    // Already released (physical up applied) before the deadline: nothing to release.
+    let capture = diag::Capture::start();
+    let mut rig = Rig::new(Some(250), None);
+    rig.press(&[16, 17], 10);
+    rig.run(15, 100);
+    rig.set(|o| o.healthy = false);
+    rig.soft(
+        100,
+        vec![
+            DeviceEvent::Key {
+                address: addr(16),
+                pressed: false,
+            },
+            DeviceEvent::Key {
+                address: addr(17),
+                pressed: false,
+            },
+        ],
+    );
+    rig.turn(160);
+    rig.turn(350);
+    assert_eq!(rig.posts(MIC), [true, false]);
+    assert!(
+        expiry_groups(&capture).is_empty(),
+        "no expiry release group"
+    );
+}
+
+#[test]
+fn expiry_review_two_controls_one_failed_up_attribute_each_outcome() {
+    let capture = diag::Capture::start();
+    let mut rig = Rig::new(Some(250), Some(250));
+    rig.press(&[16, 17, 20], 10);
+    rig.run(15, 100);
+    rig.set(|o| o.healthy = false);
+    stall_with_soft_gap(&mut rig, 100, 60);
+    rig.deny_up.set(1); // exactly the first expiring control's up is denied
+    rig.turn(350);
+    let g = expiry_groups(&capture);
+    assert_eq!(g.len(), 2, "{g:?}");
+    let mut outcomes: Vec<_> = g
+        .iter()
+        .map(|g| (g.control, g.ownership_released))
+        .collect();
+    outcomes.sort();
+    let controls: Vec<_> = outcomes.iter().map(|o| o.0).collect();
+    assert!(
+        controls[0] != controls[1] && controls.iter().all(|c| *c > 0),
+        "{g:?}"
+    );
+    assert_eq!(
+        outcomes.iter().filter(|o| o.1 == Some(false)).count(),
+        1,
+        "{g:?}"
+    );
+    assert_eq!(outcomes.iter().filter(|o| o.1 == Some(true)).count(), 1);
+}
+
+// AIDEV-NOTE: expiry-timing final-review fix (reports/sustained-mic-expiry-timing-final-review.md).
+// The REAL reference-counting SystemEmitter over a recording KeyPoster: two Hold controls
+// own the SAME chord with different graces. The first expiry releases only that control's
+// ownership claim (no poster up); the last posts exactly one up. The diagnostic must call
+// the first an ownership release, never a posted up; only PosterSuccess proves a post.
+#[derive(Clone)]
+struct RecordingPoster(Rc<RefCell<Vec<(String, bool)>>>, Rc<Cell<u32>>);
+impl crate::switches::KeyPoster for RecordingPoster {
+    fn post(&mut self, chord: &crate::chord::Chord, down: bool) -> anyhow::Result<()> {
+        if !down && self.1.get() > 0 {
+            self.1.set(self.1.get() - 1);
+            anyhow::bail!("fixture denied poster up");
+        }
+        self.0.borrow_mut().push((format!("{chord:?}"), down));
+        Ok(())
+    }
+}
+fn shared_chord_rig() -> Rig<crate::switches::SystemEmitter<RecordingPoster>> {
+    let text = config(Some(100), Some(250)).replace(
+        "[actions.mic]\nkind='chord'\nkeys=['ctrl','opt','d']\nmode='hold'\nhold_grace_ms=100",
+        "[actions.mic]\nkind='chord'\nkeys=['f2']\nmode='hold'\nhold_grace_ms=100",
+    );
+    assert!(
+        text.contains("keys=['f2']\nmode='hold'\nhold_grace_ms=100"),
+        "fixture: same chord"
+    );
+    let calls = Rc::new(RefCell::new(vec![]));
+    let deny_up = Rc::new(Cell::new(0));
+    let emitter = crate::switches::SystemEmitter::with_poster(RecordingPoster(
+        calls.clone(),
+        deny_up.clone(),
+    ));
+    Rig::with_emitter(&text, emitter, calls, deny_up)
+}
+fn poster_ups(capture: &[diag::Record]) -> usize {
+    capture
+        .iter()
+        .filter(|r| r.code == Code::PosterSuccess && r.flags == 0)
+        .count()
+}
+
+#[test]
+fn expiry_shared_chord_first_owner_release_is_ownership_only_last_owner_posts_up() {
+    let capture = diag::Capture::start();
+    let mut rig = shared_chord_rig();
+    rig.press(&[16, 17, 20], 10);
+    rig.run(15, 100);
+    assert_eq!(rig.posts(MIC2), [true], "one OS down for the shared chord");
+    rig.set(|o| o.healthy = false);
+    stall_with_soft_gap(&mut rig, 100, 60);
+    capture.records();
+    rig.turn(200); // mic (G=100) expires: drops its claim only.
+    let first = capture.records();
+    let g = diag::decode_expiry(&first);
+    assert_eq!(g.len(), 1, "{g:?}");
+    assert_eq!(g[0].ownership_released, Some(true), "{g:?}");
+    assert_eq!(
+        rig.posts(MIC2),
+        [true],
+        "NO poster up: the other owner holds the chord"
+    );
+    assert_eq!(poster_ups(&first), 0, "no typed PosterSuccess(up) evidence");
+    assert!(rig.engine.output_down(), "mic2 still owns the OS chord");
+    rig.turn(350); // mic2 (G=250) expires: last owner, exactly one real up.
+    let last = capture.records();
+    let g = diag::decode_expiry(&last);
+    assert_eq!(g.len(), 1, "{g:?}");
+    assert_eq!(g[0].ownership_released, Some(true));
+    assert_eq!(rig.posts(MIC2), [true, false], "exactly one OS up");
+    assert_eq!(
+        poster_ups(&last),
+        1,
+        "typed PosterSuccess(up) is the posting proof"
+    );
+}
+
+#[test]
+fn expiry_shared_chord_denied_last_up_is_pending_debt_distinct_from_ownership_release() {
+    let capture = diag::Capture::start();
+    let mut rig = shared_chord_rig();
+    rig.press(&[16, 17, 20], 10);
+    rig.run(15, 100);
+    rig.set(|o| o.healthy = false);
+    stall_with_soft_gap(&mut rig, 100, 60);
+    rig.turn(200);
+    capture.records();
+    rig.deny_up.set(u32::MAX);
+    rig.turn(350);
+    let records = capture.records();
+    let g = diag::decode_expiry(&records);
+    assert_eq!(g.len(), 1, "{g:?}");
+    assert_eq!(
+        (g[0].ownership_released, g[0].cleanup_pending),
+        (Some(false), true)
+    );
+    assert_eq!(poster_ups(&records), 0);
+    assert!(
+        records
+            .iter()
+            .any(|r| r.code == Code::PosterUnknown && r.flags == 0),
+        "the denied attempt is typed poster evidence"
+    );
+    assert!(rig.engine.output_down(), "debt retained");
+    rig.deny_up.set(0);
+    rig.turn(355);
+    assert_eq!(
+        rig.posts(MIC2),
+        [true, false],
+        "existing retry posts the one up"
+    );
+    let retry = capture.records();
+    assert_eq!(poster_ups(&retry), 1, "the retry's own PosterSuccess(up)");
+    assert!(
+        diag::decode_expiry(&retry).is_empty(),
+        "retry is not an expiry"
+    );
 }

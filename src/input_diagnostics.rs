@@ -89,6 +89,9 @@ pub enum Code {
     TimingAdmission,
     TimingReturn,
     TimingUnknown,
+    ExpiryTurn,
+    ExpiryEpisode,
+    ExpiryOwner,
 }
 
 /// `frontier` is a batch frontier except at Actor/frontend original-record sites.
@@ -468,6 +471,11 @@ fn write_record(w: &mut impl Write, r: Record) -> std::io::Result<()> {
     );
     w.write_all(line.as_bytes())
 }
+/// Test/decoder access to the exact production line format.
+#[doc(hidden)]
+pub fn write_record_for_tests(w: &mut impl Write, r: Record) -> std::io::Result<()> {
+    write_record(w, r)
+}
 fn drain_to(sink: &Sink, w: &mut impl Write) -> std::io::Result<()> {
     for record in sink.drain() {
         write_record(w, record)?;
@@ -500,6 +508,10 @@ impl Capture {
     pub fn dropped(&self) -> u64 {
         self.sink.dropped.load(Ordering::Relaxed)
     }
+    /// The monotonic origin of every `us`/timestamp in this capture.
+    pub fn origin(&self) -> Instant {
+        self.sink.start
+    }
     pub fn with_blocked_writer<T>(&self, f: impl FnOnce() -> T) -> T {
         // Queue-lock contention only; this does not model a stalled OS write.
         let _lock = self.sink.buffer.lock().unwrap();
@@ -512,6 +524,93 @@ impl Drop for Capture {
             s.replace(None);
         });
     }
+}
+
+/// Decoded grace-expiry group (see docs/input-diagnostics.md). Timestamps share the
+/// capture origin, in microseconds; `None` is unknown, never zero. `complete` is false
+/// for any partial/misordered group, which is then inconclusive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpiryTiming {
+    pub complete: bool,
+    pub control: u16,
+    /// Known only with a coherent current entry; `None` is unknown, never a number.
+    pub current_turn: Option<u64>,
+    /// Known only for a coherent completed turn that returned before the current entry.
+    pub previous_turn: Option<u64>,
+    /// Outcome of releasing THIS CONTROL'S ownership claim at expiry: `Some(true)` the
+    /// claim was released (its output is no longer down), `Some(false)` the up attempt
+    /// failed and cleanup debt is pending. NOT proof of a posted OS key-up: a chord shared
+    /// with another owner is only reference-decremented. Only typed `PosterSuccess` (flags
+    /// 0) proves a successful poster up call, and nothing here proves OS/app receipt.
+    pub ownership_released: Option<bool>,
+    pub cleanup_pending: bool,
+    pub current_entry: Option<u64>,
+    pub previous_entry: Option<u64>,
+    pub previous_body_end: Option<u64>,
+    pub previous_wake: Option<u64>,
+    pub previous_return: Option<u64>,
+    pub anchor: Option<u64>,
+    pub deadline: Option<u64>,
+    pub recovery_blocked: u16,
+    pub hard_generation: Option<u64>,
+    pub drain_at: Option<u64>,
+    pub drain_frontier: Option<u64>,
+}
+/// Groups `ExpiryTurn`, `ExpiryEpisode`, `ExpiryOwner` records sharing one emission.
+pub fn decode_expiry(records: &[Record]) -> Vec<ExpiryTiming> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < records.len() {
+        let r = records[i];
+        if !matches!(
+            r.code,
+            Code::ExpiryTurn | Code::ExpiryEpisode | Code::ExpiryOwner
+        ) {
+            i += 1;
+            continue;
+        }
+        let group = records.get(i..i + 3);
+        let same = |x: &Record| x.elapsed_us == r.elapsed_us && x.context == r.context;
+        match group {
+            Some([t, e, o])
+                if t.code == Code::ExpiryTurn
+                    && e.code == Code::ExpiryEpisode
+                    && o.code == Code::ExpiryOwner
+                    && same(e)
+                    && same(o) =>
+            {
+                out.push(ExpiryTiming {
+                    complete: true,
+                    control: t.context.control,
+                    current_turn: (t.flags & 1 == 1).then_some(t.value),
+                    previous_turn: (e.flags & 0x8000 != 0).then_some(e.value),
+                    ownership_released: Some(t.flags & 2 != 0),
+                    cleanup_pending: t.flags & 2 == 0,
+                    current_entry: t.extra[0],
+                    previous_entry: t.extra[1],
+                    previous_body_end: t.extra[2],
+                    previous_return: e.extra[0],
+                    previous_wake: e.extra[1],
+                    anchor: o.extra[0],
+                    deadline: o.extra[1],
+                    recovery_blocked: e.flags & 0x7fff,
+                    hard_generation: e.extra[2],
+                    drain_at: o.extra[2],
+                    drain_frontier: (o.flags & 1 == 1).then_some(o.value),
+                });
+                i += 3;
+            }
+            _ => {
+                out.push(ExpiryTiming {
+                    complete: false,
+                    control: r.context.control,
+                    ..Default::default()
+                });
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -242,12 +242,83 @@ impl TurnController {
                 engine.hold_protectable(device, name)
             }
         });
+        let evidence = (!expired.is_empty() && diag::enabled()).then_some((
+            episode.anchor,
+            episode.tainted,
+            episode.boundary,
+        ));
         if episode.deadlines.is_empty() {
             self.episodes.remove(device);
         }
         for name in expired {
+            // AIDEV-NOTE: diagnostic only. Emitted for an expiry that ATTEMPTED to release
+            // owned output, with this control's OWNERSHIP outcome read back after the attempt
+            // (a shared chord is only reference-decremented, so this is not a posted up;
+            // PosterSuccess is). A denied/failed up is cleanup-pending debt.
+            let owned = evidence.is_some() && engine.output_down_for(device, &name);
             let _ = engine.release_ownership_of(device, &name);
+            if let Some((anchor, tainted, boundary)) = evidence
+                && owned
+            {
+                let ownership_released = !engine.output_down_for(device, &name);
+                self.expiry_evidence(
+                    engine,
+                    device,
+                    &name,
+                    anchor,
+                    tainted,
+                    boundary,
+                    ownership_released,
+                    now,
+                );
+            }
         }
+    }
+    /// Read-only snapshot of the recovery gates at expiry (never consulted by control).
+    #[allow(clippy::too_many_arguments)]
+    fn expiry_evidence<E: Emitter>(
+        &self,
+        engine: &Switches<E>,
+        device: &str,
+        name: &str,
+        anchor: Instant,
+        tainted: bool,
+        boundary: u64,
+        ownership_released: bool,
+        now: Instant,
+    ) {
+        let grace = engine.hold_grace(device, name);
+        let drain = self.drains.get(device).copied();
+        let hard_ok = self.hard_base.contains_key(device)
+            && self.hard_base.get(device) == self.hard_seen.get(device);
+        let blocked = u16::from(tainted)
+            | (u16::from(drain.is_none()) << 1)
+            | (u16::from(drain.is_some_and(|d| !(d.at > anchor && d.at <= now))) << 2)
+            | (u16::from(drain.is_some_and(|d| d.frontier < boundary)) << 3)
+            | (u16::from(
+                drain.is_some_and(|d| self.processed.get(device).is_none_or(|p| *p < d.frontier)),
+            ) << 4)
+            | (u16::from(!hard_ok) << 5);
+        let control = self
+            .controls
+            .iter()
+            .find(|(address, control)| address.device == device && control.id == name)
+            .map_or(0, |(_, control)| control.diagnostic_ordinal);
+        diag::timing::expiry(
+            Context {
+                epoch: self.epochs.get(device).copied(),
+                control,
+                ..Default::default()
+            },
+            diag::timing::Expiry {
+                anchor,
+                deadline: grace.and_then(|g| anchor.checked_add(g)).unwrap_or(anchor),
+                blocked,
+                ownership_released,
+                hard_generation: self.hard_seen.get(device).copied(),
+                drain: drain.map(|d| (d.at, d.frontier)),
+            },
+        );
     }
 
     pub fn new(devices: &[DeviceConfig]) -> Self {

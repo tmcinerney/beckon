@@ -835,6 +835,19 @@ impl<E: Emitter> Switches<E> {
             .filter_map(|c| c.hold_grace.map(|g| (c.name.clone(), g)))
             .collect()
     }
+    /// Diagnostic only: whether the named control currently owns posted output.
+    pub fn output_down_for(&self, device: &str, name: &str) -> bool {
+        self.controls
+            .iter()
+            .any(|c| c.device == device && c.name == name && c.down)
+    }
+    /// Diagnostic only: the configured opt-in grace of the named control.
+    pub fn hold_grace(&self, device: &str, name: &str) -> Option<Duration> {
+        self.controls
+            .iter()
+            .find(|c| c.device == device && c.name == name)
+            .and_then(|c| c.hold_grace)
+    }
     /// Whether the named control is still protectable (live membership, owned output).
     pub fn hold_protectable(&self, device: &str, name: &str) -> bool {
         self.protectable_holds(device)
