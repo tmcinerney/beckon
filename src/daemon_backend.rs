@@ -5,8 +5,9 @@ use anyhow::{Result, bail};
 use beckon::{
     config::Config,
     core::{AgentPresentation, AgentRef, AgentSource, BindingService, BindingStore},
-    daemon_turn::TurnController,
+    daemon_turn::{BindingActivation, TurnController},
     display::{DeviceInputBatch, DisplaySet, InputPollBudget},
+    input_diagnostics::{self as diag, Attempt, Code},
     ipc::{MAX_ACCEPTS_PER_TURN, PeerPump},
     runtime::{BuildIdentity, LedgerRead, RuntimeInputs, RuntimeSnapshot, RuntimeState},
     slow_job::{JobOutcome, SourceJobs},
@@ -55,6 +56,10 @@ pub(super) struct State<E: Emitter, S: BindingStore> {
     refresh_cursor: usize,
     presentation: PresentationPublisher,
     confirm: beckon::action::RepeatPressConfirm,
+    /// AIDEV-NOTE: the ONE decision clock shared by turn admission/activation
+    /// creation and every navigation freshness check (incl. final submission).
+    /// Production is always the real monotonic Instant::now; only tests inject.
+    clock: std::rc::Rc<dyn Fn() -> Instant>,
 }
 impl<E: Emitter, S: BindingStore> State<E, S> {
     pub fn new(
@@ -86,6 +91,7 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
             refresh_cursor: 0,
             presentation: PresentationPublisher::default(),
             confirm: Default::default(),
+            clock: std::rc::Rc::new(Instant::now),
             config,
         })
     }
@@ -121,7 +127,17 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
         self.displays.stop_transports();
     }
     pub fn step(&mut self, listener: &UnixListener, host: Vec<DeviceInputBatch>) -> Instant {
-        let now = Instant::now();
+        let clock = self.clock.clone();
+        self.step_with_clock(listener, host, move || clock())
+    }
+    fn step_with_clock(
+        &mut self,
+        listener: &UnixListener,
+        host: Vec<DeviceInputBatch>,
+        mut clock: impl FnMut() -> Instant,
+    ) -> Instant {
+        let now = clock();
+        diag::timing::turn_entry(now);
         let navigation_active = self.navigation_active();
         let outcome = self.turns.service_transports(
             &mut self.switches,
@@ -131,7 +147,7 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
                 deadline: now + Duration::from_millis(5),
                 max_raw_frames: 128,
             },
-            Instant::now,
+            &mut clock,
             navigation_active,
         );
         let immediate = outcome.needs_service;
@@ -148,18 +164,8 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
         for (device, failure) in outcome.input_failures {
             self.runtime.record(&failure, Some(device), None, None, now);
         }
-        for address in outcome.activations {
-            let binding = self
-                .config
-                .devices
-                .iter()
-                .filter(|device| device.id == address.device)
-                .flat_map(|device| device.definition.keys.values())
-                .find(|key| key.members.contains(&address))
-                .and_then(|key| key.binding.clone());
-            if let Some(key) = binding
-                && let Err(error) = self.navigate(key, None)
-            {
+        for activation in outcome.activations {
+            if let Err(error) = self.navigate_input(activation) {
                 eprintln!("navigation: {error:#}");
             }
         }
@@ -169,9 +175,7 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
         {
             eprintln!("display {}: {}", failure.adapter, failure.message);
         }
-        self.turns
-            .request_captures(&mut self.switches, &mut self.displays, Instant::now());
-        if let Err(error) = self.sample(Instant::now()) {
+        if let Err(error) = self.sample(clock()) {
             eprintln!("runtime sample: {error:#}");
         }
         // Each accepted socket remains nonblocking; no accepted-client loop,
@@ -179,12 +183,12 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
         for _ in 0..MAX_ACCEPTS_PER_TURN {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let _ = self.peers.admit_unix(stream, Instant::now());
+                    let _ = self.peers.admit_unix(stream, clock());
                 }
                 Err(_) => break,
             }
         }
-        let now = Instant::now();
+        let now = clock();
         if let Some(request) = self.peers.poll(now) {
             match serde_json::from_slice::<Request>(&request.bytes) {
                 Ok(value) => {
@@ -195,27 +199,37 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
                 Err(error) => self.reply(request.id, Err(error.into()), now),
             }
         }
-        self.complete(Instant::now());
+        self.complete(clock());
         if !self.jobs.is_busy() && !self.switches.input_active() {
             let commands = self.sources.take_commands();
             if !commands.is_empty() {
                 let _ = self.submit(
                     SourceWork::Commands(self.config.clone(), commands),
                     Pending::Metadata,
-                    Instant::now(),
+                    clock(),
                 );
             } else if let Some((source, config)) = self.next_source_refresh(now) {
                 let _ = self.submit(
                     SourceWork::Refresh(config),
                     Pending::Periodic { source },
-                    Instant::now(),
+                    clock(),
                 );
             }
         }
+        // AIDEV-NOTE: the10ms owner lease must not span main-thread sampling,
+        // IPC or result handling. Issue it last, after feedback and other work;
+        // returning an already-due wake cannot recover a lease spent in this turn.
+        let capture_at = clock();
+        diag::timing::body_end(capture_at);
+        self.turns
+            .request_captures(&mut self.switches, &mut self.displays, capture_at);
+        let now = clock();
         if immediate {
-            return Instant::now();
+            diag::timing::turn_return(now, now);
+            return now;
         }
-        self.switches
+        let wake = self
+            .switches
             .next_deadline()
             .into_iter()
             .chain(self.turns.next_capture_wake())
@@ -223,7 +237,9 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
             .map_or(now + Duration::from_millis(10), |at| {
                 at.min(now + Duration::from_millis(10))
             })
-            .max(now)
+            .max(now);
+        diag::timing::turn_return(now, wake);
+        wake
     }
     fn next_source_refresh(&mut self, now: Instant) -> Option<(String, Config)> {
         let mut targets = self
@@ -373,10 +389,30 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
         }
     }
     fn prepare_slow(&mut self) -> Result<()> {
+        self.prepare_slow_for_binding(None)
+    }
+    fn prepare_slow_for_binding(
+        &mut self,
+        trigger: Option<&beckon::device::Address>,
+    ) -> Result<()> {
         for device in &self.config.devices {
             self.switches.cancel_pending(&device.id);
         }
-        if self.jobs.is_busy() || self.switches.slow_work_blocked() {
+        let blocked = trigger.map_or_else(
+            || self.switches.slow_work_blocked(),
+            |address| self.switches.slow_work_blocked_except_binding(address),
+        );
+        let worker_busy = self.jobs.is_busy();
+        if worker_busy || blocked {
+            diag::current(
+                if worker_busy {
+                    Code::WorkerBusy
+                } else {
+                    Code::InputBusy
+                },
+                0,
+                0,
+            );
             bail!("busy; input/output or a source job is active");
         }
         Ok(())
@@ -386,7 +422,133 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
         let reference = BindingService::new(&self.store, &self.sources)
             .with_keys(&self.config.bindings)
             .pane_for_key(&key)?;
-        let now = Instant::now();
+        self.submit_navigation(key, reference, peer, None)
+    }
+    fn validate_input_activation(&self, activation: &BindingActivation) -> Result<()> {
+        let address = activation.address();
+        if !activation.is_current(
+            (self.clock)(),
+            self.displays.transport_epoch(&address.device),
+        ) || !self
+            .config
+            .bindings
+            .iter()
+            .any(|key| key == activation.binding())
+            || !self
+                .config
+                .devices
+                .iter()
+                .filter(|device| device.id == address.device)
+                .flat_map(|device| device.definition.keys.values())
+                .any(|key| {
+                    key.action.is_none()
+                        && key.binding.as_deref() == Some(activation.binding())
+                        && key.members.contains(address)
+                })
+        {
+            diag::current(Code::ActivationInvalid, 0, 0);
+            bail!("stale or unconfigured physical binding activation");
+        }
+        Ok(())
+    }
+    fn navigate_input(&mut self, activation: BindingActivation) -> Result<()> {
+        let _diagnostic_scope = diag::scope(activation.diagnostic_context());
+        let mut diagnostic = Attempt::new(activation.diagnostic_context());
+        self.validate_input_activation(&activation)?;
+        diagnostic.phase(Code::StatePrepare);
+        self.prepare_slow_for_binding(Some(activation.address()))?;
+        // AIDEV-NOTE: a physical press is read-only binding resolution, never a
+        // reconcile/import/token-write operation. The IPC path stays separate.
+        diagnostic.phase(Code::StateLedger);
+        let ledger = self
+            .store
+            .load()?
+            .ok_or_else(|| anyhow::anyhow!("binding ledger unavailable"))?;
+        if ledger.state_version != beckon::core::STATE_VERSION {
+            bail!("invalid binding ledger version");
+        }
+        beckon::core::validate_bindings(&ledger.bindings)?;
+        if ledger
+            .bindings
+            .iter()
+            .any(|binding| !self.config.bindings.contains(&binding.key))
+        {
+            bail!("ledger contains unconfigured binding");
+        }
+        let key = activation.binding().to_owned();
+        diagnostic.phase(Code::StateTarget);
+        let reference = ledger
+            .bindings
+            .iter()
+            .find(|binding| binding.key == key)
+            .ok_or_else(|| anyhow::anyhow!("{key} is not bound"))?
+            .reference();
+        let source_configured = self
+            .config
+            .sources
+            .iter()
+            .any(|source| source.id == reference.source)
+            || (self.config.herdr.enabled && reference.source == beckon::core::DEFAULT_SOURCE);
+        if !source_configured {
+            diag::current(Code::SourceUnconfigured, 0, 0);
+            bail!("binding source no longer configured");
+        }
+        if !self
+            .sources
+            .panes()?
+            .iter()
+            .any(|agent| agent.matches(&reference))
+        {
+            diag::current(Code::TargetMissing, 0, 0);
+            bail!("binding has no current live cached identity");
+        }
+        if let Some(device) = self
+            .config
+            .devices
+            .iter()
+            .find(|device| device.id == activation.address().device)
+            && device.definition.adapter == "creator-micro"
+        {
+            let options = beckon::creator_micro::options(device)?;
+            let (layer, _) = activation
+                .address()
+                .address
+                .split_once('/')
+                .ok_or_else(|| anyhow::anyhow!("invalid Creator address"))?;
+            let layer = options
+                .layers
+                .get(layer)
+                .ok_or_else(|| anyhow::anyhow!("unconfigured Creator layer"))?;
+            if layer
+                .source
+                .as_ref()
+                .is_some_and(|source| *source != reference.source)
+            {
+                diag::current(Code::LayerMismatch, 0, 0);
+                bail!("binding source no longer matches its layer");
+            }
+        }
+        diagnostic.phase(Code::StateSubmit);
+        let result = self.submit_navigation(key, reference, None, Some(activation));
+        if result.is_ok() {
+            diagnostic.finish();
+        }
+        result
+    }
+    fn submit_navigation(
+        &mut self,
+        key: String,
+        reference: AgentRef,
+        peer: Option<u64>,
+        activation: Option<BindingActivation>,
+    ) -> Result<()> {
+        let _diagnostic_scope = diag::scope(
+            activation
+                .as_ref()
+                .map(|a| a.diagnostic_context())
+                .unwrap_or_default(),
+        );
+        let now = (self.clock)();
         let focused = self
             .sources
             .panes()?
@@ -401,6 +563,20 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
             key,
             confirm: confirmed.then(|| self.config.actions.confirm.keys.clone()),
         };
+        if let Some(activation) = activation {
+            // AIDEV-NOTE: final check AFTER blocking ledger/pane work, at real time:
+            // bounded original-receipt age, epoch, config, exact trigger, cleanup debt,
+            // other held controls and worker exclusivity.
+            self.validate_input_activation(&activation)?;
+            if self
+                .switches
+                .slow_work_blocked_except_binding(activation.address())
+                || self.jobs.is_busy()
+            {
+                diag::current(Code::InputBusy, 0, 0);
+                bail!("physical binding trigger no longer exclusively held");
+            }
+        }
         self.submit(
             SourceWork::Commands(self.config.clone(), vec![command]),
             Pending::Navigation { peer, arm },
@@ -413,6 +589,9 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
             .submit(work, now + Duration::from_millis(1000))
             .map_err(anyhow::Error::msg)?;
         self.job_navigation = matches!(pending, Pending::Navigation { .. });
+        if self.job_navigation {
+            diag::current(Code::JobSubmitted, 0, id);
+        }
         self.pending = Some((id, pending));
         Ok(())
     }
@@ -424,6 +603,17 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
     fn complete(&mut self, now: Instant) {
         let Some(outcome) = self.jobs.poll(now) else {
             return;
+        };
+        let diagnostic_outcome = match &outcome {
+            JobOutcome::Completed { result, .. } => {
+                if result.is_ok() {
+                    Code::JobSuccess
+                } else {
+                    Code::JobFailed
+                }
+            }
+            JobOutcome::TimedOut { .. } => Code::JobTimedOut,
+            JobOutcome::WorkerStopped { .. } => Code::JobStopped,
         };
         let (id, result) = match outcome {
             JobOutcome::Completed { id, result } => (id, result.map_err(anyhow::Error::msg)),
@@ -511,6 +701,7 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
                 }
             }
             Pending::Navigation { peer, arm } => {
+                diag::emit(diagnostic_outcome, Default::default(), 0, id);
                 if result.is_ok()
                     && peer.is_none_or(|peer| self.peers.contains(peer, now))
                     && let Some((key, reference)) = arm

@@ -17,6 +17,52 @@ fn chord(keys: &[&str]) -> Chord {
 }
 
 #[test]
+fn release_capture_observes_actual_linked_library_poster_without_profile_flags() {
+    use beckon::{
+        display::TransportEpoch,
+        input_diagnostics::{self as diag, Capture, Code, Context},
+    };
+    assert!(!diag::enabled());
+    let capture = Capture::start();
+    let calls = Calls::default();
+    let mut emitter = SystemEmitter::with_poster(Poster(calls.clone()));
+    let context = Context {
+        epoch: Some(TransportEpoch {
+            actor: 7,
+            connection: 8,
+            selector: 9,
+        }),
+        frontier: Some(12),
+        control: 3,
+        slot: 0,
+    };
+    let mic = chord(&["ctrl", "opt", "d"]);
+    {
+        let _scope = diag::scope(context);
+        emitter.emit(&mic, true).unwrap();
+        emitter.emit(&mic, false).unwrap();
+    }
+    let records = capture.records();
+    assert_eq!(
+        records.iter().map(|r| r.code).collect::<Vec<_>>(),
+        [
+            Code::PosterInvoked,
+            Code::PosterSuccess,
+            Code::PosterInvoked,
+            Code::PosterSuccess
+        ]
+    );
+    assert!(records.iter().all(|r| r.context == context));
+    assert_eq!(*calls.borrow(), [(mic.clone(), true), (mic, false)]);
+    assert_eq!(capture.dropped(), 0);
+    drop(capture);
+    assert!(
+        !diag::enabled(),
+        "dropping a local collector never installs the process sink"
+    );
+}
+
+#[test]
 fn output_sharing_preserves_exact_chord_flags_and_releases_only_the_last_owner() {
     let calls = Calls::default();
     let mut emitter = SystemEmitter::with_poster(Poster(calls.clone()));

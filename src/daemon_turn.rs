@@ -3,7 +3,14 @@
 #[cfg(test)]
 mod actor_integration;
 #[cfg(test)]
+mod diagnostic_tests;
+#[cfg(test)]
+mod ordinary_tests;
+#[cfg(test)]
+mod rearm_tests;
+#[cfg(test)]
 mod tests;
+use crate::input_diagnostics::{self as diag, Code, Context};
 use crate::{
     device::{Action, Address, DeviceConfig},
     display::{
@@ -20,8 +27,43 @@ use std::{
 
 struct Control {
     id: String,
-    binding: bool,
+    binding: Option<String>,
     two_chord: bool,
+    /// Binding-only or Chord Hold/Toggle: no deadline-sensitive decision, so its
+    /// actor downs use ordinary trust, never precision-capture admission.
+    ordinary: bool,
+    diagnostic_ordinal: u16,
+}
+
+/// Ordinary actor trust bound: original receipt and owner liveness age.
+const ORDINARY_AGE: Duration = Duration::from_millis(50);
+
+/// An accepted physical binding edge for immediate owner-thread dispatch only.
+/// Private fields and move-only ownership keep IPC/key strings from forging it.
+#[derive(Debug)]
+pub struct BindingActivation {
+    address: Address,
+    binding: String,
+    /// Original physical receipt of the accepting down (never delivery time).
+    accepted_at: Instant,
+    /// One-shot authority bound: accepted_at + 50ms, checked at final submission.
+    expires_at: Instant,
+    epoch: Option<TransportEpoch>,
+    diagnostic: Context,
+}
+impl BindingActivation {
+    pub fn address(&self) -> &Address {
+        &self.address
+    }
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+    pub fn diagnostic_context(&self) -> Context {
+        self.diagnostic
+    }
+    pub fn is_current(&self, now: Instant, epoch: Option<TransportEpoch>) -> bool {
+        self.accepted_at <= now && now <= self.expires_at && self.epoch == epoch
+    }
 }
 
 struct CaptureLeases<'a> {
@@ -40,6 +82,8 @@ struct ActorTurn<'a> {
     devices: &'a BTreeSet<String>,
     prefixes: &'a BTreeMap<String, u64>,
     samples: &'a BTreeMap<String, Instant>,
+    /// Devices with a coherent same-epoch owner liveness snapshot THIS turn.
+    live: &'a BTreeSet<String>,
 }
 // Ordered prefix validation is NOT empty-transport or capture admission.
 // Actor batches deliberately never set a cached drained=true timing token.
@@ -57,7 +101,7 @@ fn ordered_prefix(batch: &InputBatch, budget: InputPollBudget, now: Instant) -> 
 #[derive(Default, Debug)]
 pub struct TurnOutcome {
     pub needs_service: bool,
-    pub activations: Vec<Address>,
+    pub activations: Vec<BindingActivation>,
     pub control_failures: Vec<ControlFailure>,
     pub input_failures: Vec<(String, TypedFailure)>,
 }
@@ -72,9 +116,39 @@ pub struct TurnController {
     observed_at: BTreeMap<String, Instant>,
     capture_sequence: u64,
     admitted: BTreeSet<String>,
+    /// Last coherent same-epoch owner empty-read time (ownership watchdog only).
+    /// Never refreshed by an unavailable, future or backward snapshot.
+    live: BTreeMap<String, Instant>,
 }
 
 impl TurnController {
+    fn timing_slot(&self, device: &str) -> Option<usize> {
+        if !diag::enabled() {
+            return None;
+        }
+        let slot = self
+            .devices
+            .iter()
+            .take(diag::timing::SLOTS)
+            .position(|id| id == device);
+        if slot.is_none() {
+            diag::lost();
+        }
+        slot
+    }
+    fn timing_outcome(
+        &self,
+        device: &str,
+        request: CaptureRequest,
+        outcome: diag::timing::Outcome,
+        reason: u16,
+        at: Instant,
+        consumed: Option<Instant>,
+    ) {
+        if let Some(slot) = self.timing_slot(device) {
+            diag::timing::outcome(slot, request, outcome, reason, at, consumed);
+        }
+    }
     pub fn next_capture_wake(&self) -> Option<Instant> {
         self.requests
             .values()
@@ -84,19 +158,34 @@ impl TurnController {
     pub fn new(devices: &[DeviceConfig]) -> Self {
         let mut controls = BTreeMap::new();
         for device in devices {
-            for (id, key) in &device.definition.keys {
-                let two_chord = key
+            for (ordinal, (id, key)) in device.definition.keys.iter().enumerate() {
+                let action = key
                     .action
                     .as_ref()
-                    .and_then(|id| device.definition.actions.get(id))
-                    .is_some_and(|action| matches!(action, Action::TapHoldChords { .. }));
+                    .and_then(|id| device.definition.actions.get(id));
+                let two_chord =
+                    action.is_some_and(|action| matches!(action, Action::TapHoldChords { .. }));
+                // AIDEV-NOTE: legacy Chord TapHold is deliberately NOT ordinary;
+                // its admission/cleanup semantics are unchanged (deferred).
+                let ordinary = match action {
+                    None => key.action.is_none(),
+                    Some(Action::Chord { mode, .. }) => {
+                        matches!(
+                            mode,
+                            crate::device::Mode::Hold | crate::device::Mode::Toggle
+                        )
+                    }
+                    Some(Action::TapHoldChords { .. }) => false,
+                };
                 for member in &key.members {
                     controls.insert(
                         member.clone(),
                         Control {
                             id: id.clone(),
-                            binding: key.binding.is_some(),
+                            binding: key.binding.clone(),
                             two_chord,
+                            ordinary,
+                            diagnostic_ordinal: u16::try_from(ordinal + 1).unwrap_or(0),
                         },
                     );
                 }
@@ -112,6 +201,7 @@ impl TurnController {
             observed_at: BTreeMap::new(),
             capture_sequence: 0,
             admitted: BTreeSet::new(),
+            live: BTreeMap::new(),
         }
     }
 
@@ -133,6 +223,7 @@ impl TurnController {
                 devices: &BTreeSet::new(),
                 prefixes: &BTreeMap::new(),
                 samples: &BTreeMap::new(),
+                live: &BTreeSet::new(),
             },
         )
     }
@@ -164,15 +255,44 @@ impl TurnController {
                 self.requests.remove(device);
                 self.applied.remove(device);
                 self.admitted.remove(device);
+                self.live.remove(device);
                 self.observed_at.insert(device.clone(), now);
                 self.epochs.insert(device.clone(), epoch);
+                if let Some(slot) = self.timing_slot(device) {
+                    diag::timing::epoch(slot, epoch, false);
+                }
             }
         }
         let actors: BTreeSet<_> = self.epochs.keys().cloned().collect();
         let now = clock();
         let mut valid = BTreeMap::new();
+        let mut live_now = BTreeSet::new();
         for record in &mut batches {
             if let Some(epoch) = self.epochs.get(&record.device) {
+                // AIDEV-NOTE: loss metadata can precede its explicit Reset event.
+                // Clear diagnostic attribution now; this grants no control trust.
+                if matches!(
+                    record.batch.continuity,
+                    InputContinuity::Lost | InputContinuity::Reset
+                ) && record.batch.transport_epoch == Some(*epoch)
+                    && let Some(slot) = self.timing_slot(&record.device)
+                {
+                    diag::timing::epoch(slot, *epoch, true);
+                }
+                // AIDEV-NOTE: only a coherent same-epoch, non-future, non-backward
+                // owner snapshot renews liveness. Unavailable (None/contention) grants
+                // nothing this turn but is NOT itself loss; the cache ages out instead.
+                if record.batch.transport_epoch == Some(*epoch)
+                    && let Some((snapshot, at)) = record.batch.liveness
+                    && snapshot == *epoch
+                    && at <= now
+                    && self.live.get(&record.device).is_none_or(|old| at >= *old)
+                {
+                    self.live.insert(record.device.clone(), at);
+                    if now.duration_since(at) <= ORDINARY_AGE {
+                        live_now.insert(record.device.clone());
+                    }
+                }
                 let Some(frontier) = record.batch.event_frontier else {
                     record.batch.drained = false;
                     continue;
@@ -190,15 +310,24 @@ impl TurnController {
         }
         let mut claimed = Vec::new();
         for device in &actors {
-            let previous = self.observed_at.get(device).copied();
-            if previous
-                .is_some_and(|at| now < at || now.duration_since(at) > Duration::from_millis(50))
+            // Ownership watchdog: the last COHERENT owner liveness evidence expired.
+            // This is demonstrated transport silence, so the device-wide reset stays.
+            if self
+                .live
+                .get(device)
+                .is_some_and(|at| now.duration_since(*at) > ORDINARY_AGE)
             {
-                let _ = engine.reset_device(device);
+                // AIDEV-NOTE: controller-only watchdog. The owner may still be
+                // Continuous and has NOT quarantined keys still physically held, so
+                // release owned output but keep those members quarantined until their
+                // physical release (a genuine shared Reset keeps reset_device below).
+                let _ = engine.release_ownership(device);
                 engine.cancel_pending(device);
+                self.live.remove(device);
                 self.clean_at.remove(device);
                 self.observed_at.remove(device);
                 self.admitted.remove(device);
+                live_now.remove(device);
                 valid.remove(device);
                 for record in &mut batches {
                     if &record.device == device {
@@ -206,11 +335,48 @@ impl TurnController {
                     }
                 }
             }
+            let previous = self.observed_at.get(device).copied();
+            if previous
+                .is_some_and(|at| now < at || now.duration_since(at) > Duration::from_millis(50))
+            {
+                // AIDEV-NOTE: capture starvation is TIMED-only history loss. Reset
+                // timed controls (TapHoldChords + legacy Chord TapHold, unchanged
+                // semantics) and clear timed history so a genuine capture can
+                // re-establish trust; healthy ordinary ownership is untouched.
+                let _ = engine.reset_timed(device);
+                engine.cancel_pending(device);
+                self.clean_at.remove(device);
+                self.observed_at.remove(device);
+                self.admitted.remove(device);
+                if let Some(slot) = self.timing_slot(device)
+                    && let Some(epoch) = self.epochs.get(device)
+                {
+                    diag::timing::epoch(slot, *epoch, true);
+                }
+            }
             if let Some(request) = self.requests.get(device).copied() {
+                let diagnostic_timed =
+                    diag::enabled() && engine.next_hold_deadline(device).is_some();
+                let diagnostic = Context {
+                    epoch: Some(request.epoch),
+                    frontier: self.applied.get(device).copied(),
+                    ..Default::default()
+                };
                 if now >= request.expires_at || now < request.requested_at {
+                    self.timing_outcome(
+                        device,
+                        request,
+                        diag::timing::Outcome::Expired,
+                        0,
+                        now,
+                        None,
+                    );
                     engine.cancel_pending(device);
                     self.admitted.remove(device);
                     self.requests.remove(device);
+                    if diagnostic_timed {
+                        diag::emit(Code::CaptureExpired, diagnostic, 0, request.id.sequence);
+                    }
                 } else if let Some(evidence) = displays.capture_evidence(device, request.id) {
                     let clean = evidence.request == request
                         && Some(request.epoch) == displays.transport_epoch(device)
@@ -245,15 +411,72 @@ impl TurnController {
                                 displays.release_capture(device, token);
                                 engine.cancel_pending(device);
                                 self.admitted.remove(device);
+                                self.timing_outcome(
+                                    device,
+                                    request,
+                                    diag::timing::Outcome::Invalid,
+                                    1,
+                                    now,
+                                    None,
+                                );
+                                if diagnostic_timed {
+                                    diag::emit(
+                                        Code::CaptureEvidenceInvalid,
+                                        diagnostic,
+                                        1,
+                                        request.id.sequence,
+                                    );
+                                }
                             }
                         } else {
                             engine.cancel_pending(device);
                             self.admitted.remove(device);
+                            self.timing_outcome(
+                                device,
+                                request,
+                                diag::timing::Outcome::ClaimRejected,
+                                0,
+                                now,
+                                None,
+                            );
+                            if diagnostic_timed {
+                                diag::emit(
+                                    Code::CaptureClaimRejected,
+                                    diagnostic,
+                                    0,
+                                    request.id.sequence,
+                                );
+                            }
                         }
                     } else {
                         engine.cancel_pending(device);
                         self.admitted.remove(device);
+                        self.timing_outcome(
+                            device,
+                            request,
+                            diag::timing::Outcome::Invalid,
+                            0,
+                            now,
+                            None,
+                        );
+                        if diagnostic_timed {
+                            diag::emit(
+                                Code::CaptureEvidenceInvalid,
+                                diagnostic,
+                                0,
+                                request.id.sequence,
+                            );
+                        }
                     }
+                } else {
+                    self.timing_outcome(
+                        device,
+                        request,
+                        diag::timing::Outcome::NoReady,
+                        0,
+                        now,
+                        None,
+                    );
                 }
             }
         }
@@ -276,6 +499,7 @@ impl TurnController {
                 devices: &actors,
                 prefixes: &valid,
                 samples: &samples,
+                live: &live_now,
             },
         );
         outcome.control_failures.append(&mut early);
@@ -285,6 +509,7 @@ impl TurnController {
         for (device, token) in leases.tokens.clone() {
             let now = clock();
             let frontier = self.applied.get(&device).copied().unwrap_or(0);
+            let diagnostic_timed = diag::enabled() && engine.next_hold_deadline(&device).is_some();
             if !navigation_active
                 && valid.contains_key(&device)
                 && leases
@@ -301,10 +526,39 @@ impl TurnController {
                 self.observed_at
                     .insert(device.clone(), token.evidence.observed_at);
                 self.admitted.insert(device.clone());
+                self.timing_outcome(
+                    &device,
+                    token.evidence.request,
+                    diag::timing::Outcome::Consumed,
+                    0,
+                    now,
+                    Some(token.evidence.observed_at),
+                );
             } else {
                 engine.cancel_pending(&device);
                 self.clean_at.remove(&device);
                 self.admitted.remove(&device);
+                self.timing_outcome(
+                    &device,
+                    token.evidence.request,
+                    diag::timing::Outcome::ConsumeRejected,
+                    u16::from(navigation_active) | (u16::from(valid.contains_key(&device)) << 1),
+                    now,
+                    None,
+                );
+                if diagnostic_timed {
+                    diag::emit(
+                        Code::CaptureNotAdvanced,
+                        Context {
+                            epoch: Some(token.evidence.request.epoch),
+                            frontier: Some(frontier),
+                            ..Default::default()
+                        },
+                        u16::from(navigation_active)
+                            | (u16::from(valid.contains_key(&device)) << 1),
+                        token.evidence.request.id.sequence,
+                    );
+                }
             }
             leases.displays.release_capture(&device, token);
             leases.tokens.retain(|(id, _)| id != &device);
@@ -349,8 +603,20 @@ impl TurnController {
                 not_before,
                 expires_at: not_before + Duration::from_millis(10),
             };
+            if let Some(slot) = self.timing_slot(device) {
+                diag::timing::request(slot, request);
+            }
             if displays.request_capture(device, request) == CaptureRequestOutcome::Pending {
                 self.requests.insert(device.clone(), request);
+            } else {
+                self.timing_outcome(
+                    device,
+                    request,
+                    diag::timing::Outcome::RequestRejected,
+                    0,
+                    now,
+                    None,
+                );
             }
         }
     }
@@ -418,6 +684,34 @@ impl TurnController {
                     }
                 }
             }
+            // AIDEV-NOTE: ordinary actor trust = coherent current-epoch ordered
+            // prefix + fresh owner liveness + COMPLETE, non-future, <=50ms original
+            // receipt for every decoded down. No precision capture is required.
+            let decoded_downs = record
+                .batch
+                .events
+                .iter()
+                .filter(|event| {
+                    matches!(event, DeviceEvent::Key { address, pressed: true }
+                        if address.device == record.device)
+                })
+                .count();
+            let receipts = record.batch.downs;
+            let downs_fresh = receipts.count == decoded_downs
+                && (decoded_downs == 0
+                    || receipts
+                        .oldest
+                        .zip(receipts.newest)
+                        .is_some_and(|(oldest, newest)| {
+                            oldest <= newest
+                                && newest <= now
+                                && now.duration_since(oldest) <= ORDINARY_AGE
+                        }));
+            let ordinary_trusted = actor
+                && clean
+                && actor_turn.live.contains(&record.device)
+                && downs_fresh
+                && !navigation_active;
             let ambiguous = !clean
                 || !continuous
                 || (actors.contains(&record.device) && !self.admitted.contains(&record.device))
@@ -434,6 +728,11 @@ impl TurnController {
             for event in record.batch.events {
                 match event {
                     DeviceEvent::Reset { device } if device == record.device => {
+                        if let Some(slot) = self.timing_slot(&device)
+                            && let Some(epoch) = self.epochs.get(&device)
+                        {
+                            diag::timing::epoch(slot, *epoch, true);
+                        }
                         if let Err(error) = engine.reset_device(&device) {
                             outcome.control_failures.push(ControlFailure {
                                 device: device.clone(),
@@ -447,27 +746,112 @@ impl TurnController {
                     DeviceEvent::Key { address, pressed } if address.device == record.device => {
                         let held = engine.held_for(&address);
                         let Some(control) = self.controls.get(&address) else {
+                            diag::emit(
+                                Code::ControllerUnknown,
+                                Context {
+                                    epoch: record.batch.transport_epoch,
+                                    frontier: record.batch.event_frontier,
+                                    ..Default::default()
+                                },
+                                0,
+                                0,
+                            );
                             continue;
                         };
+                        let diagnostic = Context {
+                            epoch: record.batch.transport_epoch,
+                            frontier: record.batch.event_frontier,
+                            control: control.diagnostic_ordinal,
+                            slot: 0,
+                        };
+                        let ordinary = actor && control.ordinary;
+                        let flags = u16::from(clean)
+                            | (u16::from(continuous) << 1)
+                            | (u16::from(self.admitted.contains(&record.device)) << 2)
+                            | (u16::from(actor_turn.samples.contains_key(&record.device)) << 3)
+                            | (u16::from(ambiguous) << 4)
+                            | (u16::from(now >= budget.deadline) << 5)
+                            | (u16::from(pressed) << 6)
+                            | (u16::from(held) << 7)
+                            | (u16::from(control.binding.is_some()) << 8)
+                            | (u16::from(control.two_chord) << 9)
+                            | (u16::from(navigation_active) << 10)
+                            | (u16::from(record.batch.partial_frame) << 11)
+                            | (u16::from(ordinary) << 12)
+                            | (u16::from(ordinary_trusted) << 13);
+                        let reasons = u64::from(record.failure.is_some())
+                            | (u64::from(record.batch.drained) << 1)
+                            | (u64::from(record.batch.continuity == InputContinuity::Continuous)
+                                << 2)
+                            | (u64::from(record.batch.raw_frames >= budget.max_raw_frames) << 3)
+                            | (u64::from(threshold_release) << 4)
+                            | (u64::from(edges.values().any(|(down, up)| *down && *up)) << 5)
+                            | (u64::from(
+                                self.epochs.get(&record.device).copied()
+                                    == record.batch.transport_epoch,
+                            ) << 6)
+                            | (u64::from(
+                                record
+                                    .batch
+                                    .event_frontier
+                                    .zip(self.applied.get(&record.device).copied())
+                                    .is_some_and(|(new, old)| new < old),
+                            ) << 7);
+                        let _diagnostic_scope = diag::scope(diagnostic);
                         // Releases of owned output always win, including lost timing.
-                        // Clean legacy mic taps retain their ordinary same-batch behavior.
+                        // AIDEV-NOTE: actor ordinary downs (binding, Chord Hold/Toggle)
+                        // use ordinary_trusted only; timed and legacy-TapHold downs keep
+                        // the capture-derived ambiguity guard unchanged.
+                        let down_trusted = if ordinary {
+                            ordinary_trusted
+                        } else {
+                            !ambiguous
+                        };
                         if pressed
                             && !held
                             && !control.two_chord
-                            && (!clean
-                                || (actor && !actor_turn.samples.contains_key(&record.device)))
+                            && (if ordinary {
+                                !ordinary_trusted
+                            } else {
+                                !clean || (actor && ambiguous)
+                            })
                         {
+                            diag::current(Code::ControllerQuarantined, flags, reasons);
+                            if actor && let Some(slot) = self.timing_slot(&record.device) {
+                                diag::timing::failure(slot, diagnostic, now);
+                            }
                             engine.quarantine_down(&address);
                             continue;
                         }
                         if let Err(error) = engine.event(&address, pressed, now) {
+                            diag::current(Code::ControllerError, flags, reasons);
                             outcome.control_failures.push(ControlFailure {
                                 device: record.device.clone(),
                                 control: control.id.clone(),
                                 code: output_diagnostic(&error),
                             });
-                        } else if pressed && !held && control.binding && !ambiguous {
-                            outcome.activations.push(address);
+                        } else {
+                            diag::current(Code::ControllerAccepted, flags, reasons);
+                            if pressed
+                                && !held
+                                && down_trusted
+                                && let Some(binding) = &control.binding
+                            {
+                                // Bounded one-shot authority from ORIGINAL receipt.
+                                let received = if ordinary {
+                                    receipts.oldest.unwrap_or(now)
+                                } else {
+                                    now
+                                };
+                                outcome.activations.push(BindingActivation {
+                                    address,
+                                    binding: binding.clone(),
+                                    accepted_at: received,
+                                    expires_at: received + ORDINARY_AGE,
+                                    epoch: record.batch.transport_epoch,
+                                    diagnostic,
+                                });
+                            }
                         }
                     }
                     _ => {}

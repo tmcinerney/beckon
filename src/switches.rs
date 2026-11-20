@@ -1,5 +1,6 @@
 //! Pure press/release state machine. It estimates toggle state from gestures;
 //! it does not claim to observe the receiving application's state.
+use crate::input_diagnostics::{self as diag, Code};
 use crate::{
     chord::Chord,
     device::{Action, Address, DeviceConfig, Mode, Treatment},
@@ -73,7 +74,20 @@ impl<P: KeyPoster> SystemEmitter<P> {
             display::{Recovery, TypedFailure},
             runtime::PostingPermission,
         };
+        diag::current(Code::PosterInvoked, u16::from(down), 0);
         let result = self.poster.post(chord, down);
+        diag::current(
+            match &result {
+                Ok(()) => Code::PosterSuccess,
+                Err(error) => match error.downcast_ref::<crate::chord::PostingError>() {
+                    Some(crate::chord::PostingError::PermissionDenied) => Code::PosterDenied,
+                    Some(crate::chord::PostingError::EventCreation) => Code::PosterCreationFailed,
+                    None => Code::PosterUnknown,
+                },
+            },
+            u16::from(down),
+            0,
+        );
         let at = Instant::now();
         match &result {
             Ok(()) => {
@@ -158,6 +172,7 @@ impl<P: KeyPoster> Emitter for SystemEmitter<P> {
 struct Control {
     device: String,
     name: String,
+    diagnostic_ordinal: u16,
     members: Vec<Address>,
     chord: Option<Chord>,
     mode: Option<Mode>,
@@ -236,6 +251,33 @@ impl<E: Emitter> Switches<E> {
                 .controls
                 .iter()
                 .any(|control| control.hold_chord.is_none() && !control.held.is_empty())
+    }
+    /// Only a current, accepted physical binding trigger may use this predicate.
+    /// Other held members/controls and every output/cleanup obligation still block.
+    pub fn slow_work_blocked_except_binding(&self, trigger: &Address) -> bool {
+        if self.output_down() {
+            return true;
+        }
+        let mut found = false;
+        for control in &self.controls {
+            if control.release_debt || control.pulse_cleanup.is_some() {
+                return true;
+            }
+            if control.members.contains(trigger) {
+                found = true;
+                if control.chord.is_some()
+                    || control.hold_chord.is_some()
+                    || control.quarantined
+                    || control.held.len() != 1
+                    || !control.held.contains(trigger)
+                {
+                    return true;
+                }
+            } else if control.hold_chord.is_none() && !control.held.is_empty() {
+                return true;
+            }
+        }
+        !found
     }
     pub fn pending_deadline(&self, address: &Address) -> Option<Instant> {
         self.controls
@@ -366,6 +408,10 @@ impl<E: Emitter> Switches<E> {
     ) -> Vec<ControlFailure> {
         let mut failures = Vec::new();
         for control in &mut self.controls {
+            let _diagnostic_scope = diag::scope(diag::Context {
+                control: control.diagnostic_ordinal,
+                ..Default::default()
+            });
             if control.hold_chord.is_some() && control.since.is_some_and(|since| now < since) {
                 control.quarantined = true;
                 control.since = None;
@@ -390,9 +436,11 @@ impl<E: Emitter> Switches<E> {
             }
             if let Some(chord) = control.pulse_cleanup.as_ref() {
                 if self.emitter.emit(chord, false).is_ok() {
+                    diag::current(Code::CleanupSuccess, 0, 0);
                     control.pulse_cleanup = None;
                     Self::recovered(control);
                 } else {
+                    diag::current(Code::CleanupPending, 0, 0);
                     failures.push(ControlFailure {
                         device: control.device.clone(),
                         control: control.name.clone(),
@@ -468,7 +516,7 @@ impl<E: Emitter> Switches<E> {
     pub fn new(devices: &[DeviceConfig], emitter: E) -> Result<Self> {
         let mut controls = Vec::new();
         for device in devices {
-            for (name, key) in &device.definition.keys {
+            for (ordinal, (name, key)) in device.definition.keys.iter().enumerate() {
                 let action = key
                     .action
                     .as_ref()
@@ -495,6 +543,7 @@ impl<E: Emitter> Switches<E> {
                 controls.push(Control {
                     device: device.id.clone(),
                     name: name.clone(),
+                    diagnostic_ordinal: u16::try_from(ordinal + 1).unwrap_or(0),
                     members: key.members.clone(),
                     chord,
                     mode,
@@ -577,6 +626,11 @@ impl<E: Emitter> Switches<E> {
                 return Ok(());
             }
             let Some(chord) = control.chord.clone() else {
+                // AIDEV-NOTE: a chordless (binding-only) control owns no output; its
+                // quarantine clears on the LAST member's physical release only.
+                if !held && !control.release_debt && control.pulse_cleanup.is_none() {
+                    control.quarantined = false;
+                }
                 return Ok(());
             };
             if control.quarantined {
@@ -679,12 +733,14 @@ impl<E: Emitter> Switches<E> {
         let chord = control.chord.as_ref().expect("owned legacy chord");
         match emitter.emit(chord, false) {
             Ok(()) => {
+                diag::current(Code::CleanupSuccess, 0, 0);
                 control.down = false;
                 control.release_debt = false;
                 Self::recovered(control);
                 Ok(())
             }
             Err(error) => {
+                diag::current(Code::CleanupPending, 0, 0);
                 control.quarantined = true;
                 control.since = None;
                 Err(error)
@@ -744,18 +800,59 @@ impl<E: Emitter> Switches<E> {
     /// Layer changes, disconnects and orderly shutdown all release held output.
     /// Failed releases remain marked down so the next reset/drop can retry.
     pub fn reset_device(&mut self, device: &str) -> Result<()> {
+        self.reset_controls(device, |_| true)
+    }
+    /// Controller-only ownership-watchdog cleanup: identical owned-output release
+    /// and debt semantics as `reset_device`, but members still known physically
+    /// held stay held+quarantined, so a duplicate down cannot reassert or navigate
+    /// before the last member's physical release.
+    pub fn release_ownership(&mut self, device: &str) -> Result<()> {
+        let held: Vec<(usize, BTreeSet<Address>)> = self
+            .controls
+            .iter()
+            .enumerate()
+            .filter(|(_, control)| control.device == device && !control.held.is_empty())
+            .map(|(index, control)| (index, control.held.clone()))
+            .collect();
+        let result = self.reset_device(device);
+        for (index, members) in held {
+            let control = &mut self.controls[index];
+            control.held = members;
+            control.quarantined = true;
+        }
+        result
+    }
+    /// Capture-starvation cleanup: identical per-control reset semantics, but only
+    /// for controls whose decisions depend on precision timing (TapHoldChords and
+    /// legacy Chord TapHold). Ordinary Hold/Toggle/binding state is untouched.
+    pub fn reset_timed(&mut self, device: &str) -> Result<()> {
+        self.reset_controls(device, Self::timed)
+    }
+    fn timed(control: &Control) -> bool {
+        control.hold_chord.is_some() || control.mode == Some(Mode::TapHold)
+    }
+    fn reset_controls(&mut self, device: &str, scope: fn(&Control) -> bool) -> Result<()> {
         let mut failure = None;
         for control in &mut self.controls {
-            if control.device != device {
+            if control.device != device || !scope(control) {
                 continue;
             }
+            // Reset cleanup has a known control, never a current physical edge.
+            let _diagnostic_scope = diag::scope(diag::Context {
+                control: control.diagnostic_ordinal,
+                ..Default::default()
+            });
             if let Some(chord) = control.pulse_cleanup.as_ref() {
                 match self.emitter.emit(chord, false) {
                     Ok(()) => {
+                        diag::current(Code::CleanupSuccess, 0, 0);
                         control.pulse_cleanup = None;
                         Self::recovered(control);
                     }
-                    Err(error) => failure = Some(error),
+                    Err(error) => {
+                        diag::current(Code::CleanupPending, 0, 0);
+                        failure = Some(error);
+                    }
                 }
             }
             if control.down
@@ -763,11 +860,13 @@ impl<E: Emitter> Switches<E> {
             {
                 match self.emitter.emit(chord, false) {
                     Ok(()) => {
+                        diag::current(Code::CleanupSuccess, 0, 0);
                         control.down = false;
                         control.release_debt = false;
                         Self::recovered(control);
                     }
                     Err(error) => {
+                        diag::current(Code::CleanupPending, 0, 0);
                         control.release_debt = true;
                         Self::failed(control, &error, Instant::now());
                         failure = Some(
@@ -803,6 +902,219 @@ impl<E: Emitter> Drop for Switches<E> {
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
+    #[test]
+    fn diagnostics_d2_reset_held_output_has_fresh_control_scope_and_exact_cleanup_outcomes() {
+        reset_diagnostic_outcomes(false);
+    }
+    #[test]
+    fn diagnostics_d2_reset_pending_pulse_has_fresh_control_scope_and_exact_cleanup_outcomes() {
+        reset_diagnostic_outcomes(true);
+    }
+    fn reset_diagnostic_outcomes(pulse: bool) {
+        use crate::input_diagnostics::{Capture, Code, Context};
+        use std::cell::Cell;
+        struct Poster {
+            fail_up: Rc<Cell<bool>>,
+            calls: Rc<RefCell<Vec<bool>>>,
+        }
+        impl KeyPoster for Poster {
+            fn post(&mut self, _: &Chord, down: bool) -> Result<()> {
+                self.calls.borrow_mut().push(down);
+                if !down && self.fail_up.get() {
+                    anyhow::bail!("isolated reset failure");
+                }
+                Ok(())
+            }
+        }
+        for nested in [false, true] {
+            let capture = Capture::start();
+            let action = if pulse {
+                "kind='tap-hold-chords'\ntap_keys=['ctrl','opt','d']\nhold_keys=['shift','enter']\nhold_ms=300"
+            } else {
+                "kind='chord'\nkeys=['ctrl','opt','d']\nmode='hold'"
+            };
+            let config = DeviceConfig { id:"pad".into(), path:"unused-reset-fixture.toml".into(), definition:toml::from_str(&format!(
+                "adapter='test'\n[keys.a-binding]\nmembers=['pad:15']\nbinding='key1'\n[keys.mic]\nmembers=['pad:16']\naction='mic'\n[actions.mic]\n{action}"
+            )).unwrap() };
+            config.validate(&["key1".into()]).unwrap();
+            let fail_up = Rc::new(Cell::new(false));
+            let calls = Rc::new(RefCell::new(vec![]));
+            let mut engine = Switches::new(
+                &[config],
+                SystemEmitter::with_poster(Poster {
+                    fail_up: fail_up.clone(),
+                    calls: calls.clone(),
+                }),
+            )
+            .unwrap();
+            let now = Instant::now();
+            engine.event(&address(16), true, now).unwrap();
+            fail_up.set(true);
+            if pulse {
+                assert!(
+                    engine
+                        .event(&address(16), false, now + Duration::from_millis(1))
+                        .is_err()
+                );
+            }
+            let initial_attempts = if pulse { vec![true, false] } else { vec![true] };
+            assert_eq!(*calls.borrow(), initial_attempts);
+            assert!(engine.output_down());
+            capture.records();
+            let unrelated = Context {
+                epoch: Some(crate::display::TransportEpoch {
+                    actor: 91,
+                    connection: 92,
+                    selector: 93,
+                }),
+                frontier: Some(777),
+                control: 99,
+                slot: 18,
+            };
+            let _outer = nested.then(|| diag::scope(unrelated));
+            assert!(engine.reset_device("pad").is_err());
+            assert_eq!(
+                calls.borrow().len(),
+                initial_attempts.len() + 1,
+                "reset makes exactly one existing release attempt"
+            );
+            assert!(engine.output_down());
+            assert!(engine.posting_observation().cleanup_pending);
+            assert!(
+                !engine.held_for(&address(16)),
+                "reset still clears physical membership after failed cleanup"
+            );
+            let failed = capture.records();
+            fail_up.set(false);
+            engine.reset_device("pad").unwrap();
+            assert_eq!(
+                calls.borrow().len(),
+                initial_attempts.len() + 2,
+                "recovery makes exactly one existing release retry"
+            );
+            assert!(!engine.output_down());
+            assert!(!engine.posting_observation().cleanup_pending);
+            let recovered = capture.records();
+            let expected = Context {
+                control: 2,
+                ..Default::default()
+            };
+            for (records, outcome, result) in [
+                (&failed, Code::CleanupPending, Code::PosterUnknown),
+                (&recovered, Code::CleanupSuccess, Code::PosterSuccess),
+            ] {
+                assert_eq!(
+                    records
+                        .iter()
+                        .filter(|r| r.code == Code::PosterInvoked)
+                        .count(),
+                    1
+                );
+                assert!(records.iter().any(|r| r.code == result));
+                assert!(
+                    records.iter().all(|r| r.context == expected),
+                    "reset cannot inherit outer/physical origin: {records:?}"
+                );
+                assert_eq!(
+                    records.iter().filter(|r| r.code == outcome).count(),
+                    1,
+                    "actual reset outcome must be tagged: {records:?}"
+                );
+            }
+            engine.reset_device("pad").unwrap();
+            assert_eq!(
+                calls.borrow().len(),
+                initial_attempts.len() + 2,
+                "clean reset cannot add a release/replay"
+            );
+            let mut expected_attempts = initial_attempts.clone();
+            expected_attempts.extend([false, false]);
+            assert_eq!(
+                *calls.borrow(),
+                expected_attempts,
+                "reset/recovery preserve the exact release sequence"
+            );
+            assert!(capture.records().is_empty());
+            diag::current(Code::ActorKey, 0, 0);
+            assert_eq!(
+                capture.records()[0].context,
+                if nested {
+                    unrelated
+                } else {
+                    Context::default()
+                },
+                "reset restores the caller scope"
+            );
+        }
+    }
+    #[test]
+    fn diagnostics_actual_poster_and_blocked_writer_do_not_change_output() {
+        use crate::input_diagnostics::{Capture, Code};
+        struct Poster(Rc<RefCell<Vec<bool>>>);
+        impl KeyPoster for Poster {
+            fn post(&mut self, _: &Chord, down: bool) -> Result<()> {
+                self.0.borrow_mut().push(down);
+                Ok(())
+            }
+        }
+        let capture = Capture::start();
+        let calls = Rc::new(RefCell::new(vec![]));
+        let mut emitter = SystemEmitter::with_poster(Poster(calls.clone()));
+        let chord = Chord::parse(&["ctrl".into(), "opt".into(), "d".into()]).unwrap();
+        emitter.emit(&chord, true).unwrap();
+        emitter.emit(&chord, false).unwrap();
+        let records = capture.records();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.code == Code::PosterInvoked)
+                .count(),
+            2
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.code == Code::PosterSuccess)
+                .count(),
+            2
+        );
+        capture.with_blocked_writer(|| {
+            emitter.emit(&chord, true).unwrap();
+            emitter.emit(&chord, false).unwrap();
+        });
+        assert_eq!(*calls.borrow(), [true, false, true, false]);
+        assert_eq!(capture.dropped(), 4);
+    }
+    #[test]
+    fn diagnostics_actual_poster_failure_tags_do_not_copy_error_or_chord_text() {
+        use crate::input_diagnostics::{Capture, Code};
+        struct Poster(Code);
+        impl KeyPoster for Poster {
+            fn post(&mut self, _: &Chord, _: bool) -> Result<()> {
+                Err(match self.0 {
+                    Code::PosterDenied => crate::chord::PostingError::PermissionDenied.into(),
+                    Code::PosterCreationFailed => crate::chord::PostingError::EventCreation.into(),
+                    _ => anyhow::anyhow!("private-posting-error"),
+                })
+            }
+        }
+        for code in [
+            Code::PosterDenied,
+            Code::PosterCreationFailed,
+            Code::PosterUnknown,
+        ] {
+            let capture = Capture::start();
+            let mut emitter = SystemEmitter::with_poster(Poster(code));
+            assert!(
+                emitter
+                    .emit(&Chord::parse(&["enter".into()]).unwrap(), true)
+                    .is_err()
+            );
+            let records = capture.records();
+            assert!(records.iter().any(|r| r.code == code));
+            assert!(!format!("{records:?}").contains("private-posting-error"));
+        }
+    }
     struct Fake(Rc<RefCell<Vec<bool>>>);
     impl Emitter for Fake {
         fn emit(&mut self, _: &Chord, down: bool) -> Result<()> {
@@ -998,5 +1310,40 @@ mod tests {
             .event(&address(16), false, now + Duration::from_secs(1))
             .unwrap();
         assert_eq!(*calls.borrow(), [true, false]);
+    }
+
+    // AIDEV-NOTE: intentional RED (ordinary-input forward plan, review correction 4).
+    // A chordless binding quarantine must clear on its LAST member's physical release,
+    // independent of controller capture rearm; a partial release must not clear it.
+    #[test]
+    fn ordinary_input_red_chordless_binding_quarantine_clears_only_on_last_member_release() {
+        let definition =
+            toml::from_str("adapter='test'\n[keys.nav]\nmembers=['pad:6','pad:7']\nbinding='key1'")
+                .unwrap();
+        let device = DeviceConfig {
+            id: "pad".into(),
+            path: "pad.toml".into(),
+            definition,
+        };
+        device.validate(&["key1".into()]).unwrap();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut switches = Switches::new(&[device], Fake(calls.clone())).unwrap();
+        let now = Instant::now();
+        switches.quarantine_down(&address(6));
+        switches.event(&address(7), true, now).unwrap();
+        switches.event(&address(6), false, now).unwrap();
+        let partial_release_still_blocked = switches.slow_work_blocked_except_binding(&address(7));
+        switches.event(&address(7), false, now).unwrap();
+        switches.event(&address(6), true, now).unwrap();
+        let fresh_gesture_blocked = switches.slow_work_blocked_except_binding(&address(6));
+        assert!(
+            calls.borrow().is_empty(),
+            "binding-only control never posts"
+        );
+        assert_eq!(
+            (partial_release_still_blocked, fresh_gesture_blocked),
+            (true, false),
+            "quarantine survives partial release, clears on last-member release, fresh down is usable"
+        );
     }
 }

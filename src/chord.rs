@@ -76,7 +76,17 @@ impl Chord {
             fn CGPreflightPostEventAccess() -> bool;
         }
         // Do not prompt from a LaunchAgent or silently pretend synthesis worked.
-        if !unsafe { CGPreflightPostEventAccess() } {
+        let allowed = unsafe { CGPreflightPostEventAccess() };
+        crate::input_diagnostics::current(
+            if allowed {
+                crate::input_diagnostics::Code::PostAllowed
+            } else {
+                crate::input_diagnostics::Code::PostDenied
+            },
+            0,
+            0,
+        );
+        if !allowed {
             return Err(PostingError::PermissionDenied.into());
         }
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)

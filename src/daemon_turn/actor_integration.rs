@@ -128,6 +128,367 @@ impl Rig {
 }
 
 #[test]
+fn runtime_input_regression_normal_refresh_must_not_drop_rex_navigation_and_held_mic() {
+    normal_refresh_input(5);
+}
+
+#[test]
+fn runtime_input_regression_normal_refresh_other_separated_cadences() {
+    for cadence in [3, 4] {
+        normal_refresh_input(cadence);
+    }
+}
+
+fn rex_input_rig(start: Instant) -> Rig {
+    rex_input_rig_with_config(start, device_config())
+}
+
+fn rex_input_rig_with_config(start: Instant, config: DeviceConfig) -> Rig {
+    let mut rig = Rig::new(config, start, FakeContext::new());
+    for (index, key) in rig.plan.keys.iter_mut().take(6).enumerate() {
+        key.key = format!("key{}", index + 1);
+        key.source = Some("rex".into());
+        key.state = Some(crate::render::AgentState::Idle);
+    }
+    rig
+}
+
+fn separated_tick(rig: &mut Rig, start: Instant, tick: u64, cadence: u64) -> TurnOutcome {
+    rig.clock.set(start + ms(tick));
+    rig.owner.step();
+    if tick.is_multiple_of(cadence) {
+        rig.main()
+    } else {
+        TurnOutcome::default()
+    }
+}
+
+fn normal_refresh_input(cadence: u64) {
+    // Same ordinary hold mic and six Rex bindings as the runtime-only deployment;
+    // no two-chord/AG18 gesture, read fault, blocked fake operation or forged capture.
+    let start = Instant::now();
+    let mut rig = rex_input_rig(start);
+    rig.start();
+    let mut baseline_activations = Vec::new();
+    // One production owner step per millisecond, one main turn per5ms. Unlike
+    // Rig::cycle, this never runs several main/owner turns at one fake instant.
+    for tick in 0..=200 {
+        rig.clock.set(start + ms(tick));
+        if tick == 100 {
+            rig.owner.push_key(6, true);
+            rig.owner.push_key(16, true);
+        }
+        if tick == 125 {
+            rig.owner.push_key(6, false);
+            rig.owner.push_key(16, false);
+        }
+        rig.owner.step();
+        if tick.is_multiple_of(cadence) {
+            baseline_activations.extend(rig.main().activations);
+        }
+    }
+    assert_eq!(
+        baseline_activations.len(),
+        1,
+        "quiet-period navigation must first work"
+    );
+    assert_eq!(rig.downs(), 1, "quiet-period mic must first work");
+    assert!(!rig.engine.output_down(), "baseline release was delivered");
+    assert!(rig.turns.admitted.contains("creator-micro"));
+    let stable_writes = rig.owner.snapshot().write_reports;
+    let mut refresh_at = None;
+    let mut activations = Vec::new();
+    let mic: crate::device::Address = "creator-micro:rex/16".to_string().try_into().unwrap();
+    let navigation: crate::device::Address = "creator-micro:rex/6".to_string().try_into().unwrap();
+    let mut first_delivery = None;
+    let mut finished_at = 0;
+    for tick in 201..=900 {
+        rig.clock.set(start + ms(tick));
+        rig.owner.step();
+        if tick.is_multiple_of(cadence) {
+            let ready = rig
+                .turns
+                .requests
+                .get("creator-micro")
+                .and_then(|request| rig.displays.capture_evidence("creator-micro", request.id))
+                .is_some();
+            activations.extend(rig.main().activations);
+            if refresh_at.is_some() && first_delivery.is_none() && rig.engine.held_for(&mic) {
+                first_delivery = Some((tick, ready));
+            }
+        }
+        if refresh_at.is_none() && rig.owner.snapshot().write_reports > stable_writes {
+            // Observe the UNCHANGED normal400ms feedback refresh, then supply
+            // valid AG downs while that real multi-report output is in flight.
+            refresh_at = Some(tick);
+            rig.owner.push_key(6, true);
+            rig.owner.push_key(16, true);
+        }
+        if refresh_at.is_some_and(|at| tick >= at + 60) {
+            finished_at = tick;
+            break;
+        }
+    }
+    let refreshed =
+        refresh_at.expect("normal refresh must actually send, not a synthetic busy flag");
+    let snapshot = rig.owner.snapshot();
+    let observation = rig.displays.diagnostics()["creator-micro"].clone();
+    let actual = (activations.len(), rig.downs() - 1, rig.engine.output_down());
+    assert!(
+        matches!(first_delivery, Some((tick, false)) if tick > refreshed),
+        "exercise actual output/capture overlap, not just a settled capture"
+    );
+    assert!(
+        observation.last_failure.is_none(),
+        "no injected input or output fault"
+    );
+    assert!(
+        rig.engine.treatments().contains_key(&mic),
+        "held microphone red feedback is produced"
+    );
+    assert!(
+        rig.engine.held_for(&mic) && rig.engine.held_for(&navigation),
+        "both valid downs reached Switches through the production frontend/controller"
+    );
+    assert_eq!(
+        snapshot.queued_raw_reports, 0,
+        "valid press reports were actually read"
+    );
+    assert_eq!(snapshot.failed_writes, 0, "no injected write fault");
+    assert_eq!(observation.connectivity, Connectivity::Connected);
+    let sent = &snapshot
+        .rpcs
+        .iter()
+        .rev()
+        .find(|rpc| rpc["method"] == "v.oai.thstatus")
+        .expect("production Actor sends held-mic lighting")["params"];
+    for id in [16, 17] {
+        assert!(
+            sent.as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == id && entry["c"] == 0xFF0000),
+            "joined mic member {id} receives configured red through the real Actor"
+        );
+    }
+    assert_eq!(
+        actual,
+        (1, 1, true),
+        "ordinary feedback refresh must not swallow navigation and held-mic presses"
+    );
+    rig.owner.push_key(6, false);
+    rig.owner.push_key(16, false);
+    for tick in finished_at + 1..=finished_at + 40 {
+        separated_tick(&mut rig, start, tick, cadence);
+    }
+    assert!(
+        !rig.engine.output_down(),
+        "ordinary physical release must clean up without waiting for new capture authority"
+    );
+    assert!(!rig.engine.treatments().contains_key(&mic));
+    assert_eq!(
+        rig.calls
+            .borrow()
+            .iter()
+            .map(|(_, down)| *down)
+            .collect::<Vec<_>>(),
+        [true, false, true, false]
+    );
+    rig.owner.stop();
+    for _ in 0..20 {
+        rig.owner.step();
+    }
+}
+
+#[test]
+fn runtime_input_regression_faulted_or_unconfigured_downs_never_replay_on_recovery() {
+    for cause in ["loss", "selector", "gap", "overflow"] {
+        let start = Instant::now();
+        let mut rig = rex_input_rig(start);
+        rig.start();
+        for tick in 0..=200 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        assert!(rig.turns.admitted.contains("creator-micro"));
+        match cause {
+            "loss" => rig.owner.fail_read(),
+            "selector" => rig.owner.push_selector(1, 2),
+            "overflow" => {
+                for _ in 0..300 {
+                    rig.owner.push_rpc(serde_json::json!({"m":"unrelated"}));
+                }
+            }
+            _ => {}
+        }
+        rig.owner.push_key(6, true);
+        rig.owner.push_key(16, true);
+        let first = if cause == "gap" { 251 } else { 201 };
+        let mut activations = Vec::new();
+        for tick in first..=2400 {
+            if tick == 300 && cause == "selector" {
+                rig.owner.push_selector(1, 3);
+            }
+            activations.extend(separated_tick(&mut rig, start, tick, 5).activations);
+        }
+        assert!(
+            activations.is_empty(),
+            "{cause}: invalid/unknown held press must not be replayed"
+        );
+        assert_eq!(rig.downs(), 0, "{cause}: no mic output from unproved input");
+        assert!(!rig.engine.output_down());
+        assert_eq!(
+            rig.displays.diagnostics()["creator-micro"].connectivity,
+            Connectivity::Connected,
+            "{cause}: actual transport recovered, not a permanently dead fake"
+        );
+        rig.owner.push_key(6, false);
+        rig.owner.push_key(16, false);
+        for tick in 2401..=2440 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        rig.owner.push_key(6, true);
+        rig.owner.push_key(16, true);
+        for tick in 2441..=2480 {
+            activations.extend(separated_tick(&mut rig, start, tick, 5).activations);
+        }
+        assert_eq!(
+            activations.len(),
+            1,
+            "{cause}: release and fresh ordered input must rearm"
+        );
+        assert_eq!(
+            rig.downs(),
+            1,
+            "{cause}: fresh mic press must work after real recovery"
+        );
+        rig.owner.push_key(6, false);
+        rig.owner.push_key(16, false);
+        for tick in 2481..=2520 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        assert!(!rig.engine.output_down());
+        rig.owner.stop();
+        for _ in 0..20 {
+            rig.owner.step();
+        }
+    }
+}
+
+#[test]
+fn runtime_input_regression_actual_stale_epoch_batch_cannot_admit_ordinary_edges() {
+    let start = Instant::now();
+    let mut rig = rex_input_rig(start);
+    rig.start();
+    for tick in 0..=200 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.push_key(6, true);
+    rig.owner.push_key(16, true);
+    rig.clock.set(start + ms(201));
+    rig.owner.step();
+    let old = rig.displays.poll_input_batches(
+        InputPollMode::DrainOnly,
+        InputPollBudget {
+            deadline: start + ms(207),
+            max_raw_frames: 128,
+        },
+        || start + ms(202),
+    );
+    assert!(
+        old.iter().any(|batch| batch
+            .batch
+            .events
+            .iter()
+            .any(|event| matches!(event, DeviceEvent::Key { pressed: true, .. }))),
+        "stash a real decoded Actor batch, not fabricated epoch metadata"
+    );
+    let old_epoch = old[0].batch.transport_epoch;
+    rig.owner.push_selector(1, 6);
+    rig.clock.set(start + ms(211));
+    rig.owner.step();
+    assert_ne!(rig.displays.transport_epoch("creator-micro"), old_epoch);
+    let outcome = rig.turns.service_transports(
+        &mut rig.engine,
+        &mut rig.displays,
+        old,
+        InputPollBudget {
+            deadline: start + ms(216),
+            max_raw_frames: 128,
+        },
+        || start + ms(211),
+        false,
+    );
+    assert!(outcome.activations.is_empty());
+    assert_eq!(rig.downs(), 0);
+    assert!(!rig.engine.output_down());
+    rig.owner.stop();
+    for _ in 0..20 {
+        rig.owner.step();
+    }
+}
+
+#[test]
+fn runtime_input_regression_timed_hold_during_refresh_still_requires_covered_capture() {
+    let start = Instant::now();
+    let mut rig = rex_input_rig_with_config(start, timed_config(false));
+    rig.start();
+    let mut deadline = None;
+    let mut first_frame_reports = 0;
+    let mut refresh_seen = false;
+    for tick in 0..=600 {
+        if tick == 125 {
+            rig.owner.push_key(16, true);
+        }
+        separated_tick(&mut rig, start, tick, 5);
+        if deadline.is_none() && tick >= 125 {
+            deadline = rig.engine.next_hold_deadline("creator-micro");
+        }
+        if tick == 200 {
+            first_frame_reports = rig.owner.snapshot().write_reports;
+        }
+        if tick > 200 && rig.owner.snapshot().write_reports > first_frame_reports {
+            refresh_seen = true;
+        }
+        if deadline.is_some_and(|at| start + ms(tick) >= at) {
+            assert!(
+                refresh_seen,
+                "real unchanged periodic output overlaps the hold deadline"
+            );
+            assert_eq!(
+                rig.downs(),
+                0,
+                "receipt time cannot fire a timed hold while its capture is unavailable"
+            );
+            let ready = rig
+                .turns
+                .requests
+                .get("creator-micro")
+                .and_then(|request| rig.displays.capture_evidence("creator-micro", request.id));
+            assert!(
+                ready.is_none(),
+                "this case actually lacks a covered Ready capture"
+            );
+            rig.owner.push_key(16, false);
+            for later in tick + 1..=tick + 40 {
+                separated_tick(&mut rig, start, later, 5);
+            }
+            assert_eq!(
+                rig.downs(),
+                0,
+                "release before the covering proof cancels, never a deferred tap/hold"
+            );
+            assert!(!rig.engine.output_down());
+            rig.owner.stop();
+            for _ in 0..20 {
+                rig.owner.step();
+            }
+            return;
+        }
+    }
+    panic!("a legitimately admitted timed press must establish its original deadline");
+}
+
+#[test]
 fn daemon_turn_actor_barrier_real_actor_release_reset_flood_loss_and_watchdog_cleanup() {
     for cause in ["release", "selector", "flood", "loss", "watchdog"] {
         let zero = Instant::now() + ms(20);
@@ -692,4 +1053,414 @@ fn daemon_turn_glove80_publication_contention_real_actor_shared_context_ipc_sour
         assert!(Instant::now() < limit);
         std::thread::yield_now();
     }
+}
+
+// AIDEV-NOTE: intentional RED (claude-ordinary-input-forward-plan.md §7 RED A).
+// Healthy ordered current-epoch Actor input, unchanged production main() order,
+// but owner/main run every 15ms so every 10ms capture request expires unclaimed.
+// Ordinary navigation and plain held mic must not depend on capture success.
+struct SlowLoop {
+    activations: usize,
+    ready_seen: bool,
+    admitted_seen: bool,
+}
+fn slow_loop(rig: &mut Rig, start: Instant, ticks: std::ops::RangeInclusive<u64>) -> SlowLoop {
+    let mut result = SlowLoop {
+        activations: 0,
+        ready_seen: false,
+        admitted_seen: false,
+    };
+    for tick in ticks.step_by(15) {
+        rig.clock.set(start + ms(tick));
+        rig.owner.step();
+        result.ready_seen |= rig
+            .turns
+            .requests
+            .get("creator-micro")
+            .and_then(|request| rig.displays.capture_evidence("creator-micro", request.id))
+            .is_some();
+        result.activations += rig.main().activations.len();
+        result.admitted_seen |= rig.turns.admitted.contains("creator-micro");
+    }
+    result
+}
+fn assert_healthy_without_capture(rig: &Rig, run: &SlowLoop, case: &str) {
+    assert!(
+        !run.ready_seen,
+        "{case}: precondition, no capture ever Ready"
+    );
+    assert!(
+        !run.admitted_seen,
+        "{case}: precondition, no capture ever admitted"
+    );
+    let observation = rig.displays.diagnostics()["creator-micro"].clone();
+    assert_eq!(observation.connectivity, Connectivity::Connected, "{case}");
+    assert!(
+        observation.last_failure.as_ref().is_none_or(|f| !f.active),
+        "{case}: healthy transport, no active input/output fault: {observation:?}"
+    );
+    assert_eq!(
+        rig.owner.snapshot().queued_raw_reports,
+        0,
+        "{case}: reports read"
+    );
+    assert_eq!(rig.owner.snapshot().failed_writes, 0, "{case}");
+}
+fn stop_owner(rig: &mut Rig) {
+    rig.owner.stop();
+    for _ in 0..20 {
+        rig.owner.step();
+    }
+}
+
+#[test]
+fn ordinary_input_red_a_navigation_accepted_without_successful_capture() {
+    let start = Instant::now();
+    let mut rig = rex_input_rig(start);
+    rig.start();
+    let settle = slow_loop(&mut rig, start, 0..=300);
+    assert_eq!(settle.activations, 0);
+    rig.owner.push_key(6, true);
+    let down = slow_loop(&mut rig, start, 315..=390);
+    rig.owner.push_key(6, false);
+    let up = slow_loop(&mut rig, start, 405..=480);
+    let all = SlowLoop {
+        activations: settle.activations + down.activations + up.activations,
+        ready_seen: settle.ready_seen || down.ready_seen || up.ready_seen,
+        admitted_seen: settle.admitted_seen || down.admitted_seen || up.admitted_seen,
+    };
+    assert_healthy_without_capture(&rig, &all, "navigation");
+    assert!(rig.calls.borrow().is_empty(), "navigation never posts");
+    assert_eq!(
+        (down.activations, up.activations),
+        (1, 0),
+        "healthy ordered key1 down must activate navigation exactly once without a capture lease"
+    );
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn ordinary_input_red_a_plain_held_mic_without_successful_capture() {
+    let start = Instant::now();
+    let mut rig = rex_input_rig(start);
+    rig.start();
+    let mic: crate::device::Address = "creator-micro:rex/16".to_string().try_into().unwrap();
+    let settle = slow_loop(&mut rig, start, 0..=300);
+    rig.owner.push_key(16, true);
+    let down = slow_loop(&mut rig, start, 315..=390);
+    let posted_down = rig
+        .calls
+        .borrow()
+        .iter()
+        .map(|(_, d)| *d)
+        .collect::<Vec<_>>();
+    let red_while_held = rig.engine.treatments().contains_key(&mic);
+    let output_down = rig.engine.output_down();
+    rig.owner.push_key(16, false);
+    let up = slow_loop(&mut rig, start, 405..=480);
+    let all = SlowLoop {
+        activations: settle.activations + down.activations + up.activations,
+        ready_seen: settle.ready_seen || down.ready_seen || up.ready_seen,
+        admitted_seen: settle.admitted_seen || down.admitted_seen || up.admitted_seen,
+    };
+    assert_healthy_without_capture(&rig, &all, "mic");
+    assert!(
+        !rig.engine.output_down(),
+        "physical release leaves no owned output"
+    );
+    let posted = rig
+        .calls
+        .borrow()
+        .iter()
+        .map(|(_, d)| *d)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (posted_down, output_down, red_while_held, posted),
+        (vec![true], true, true, vec![true, false]),
+        "plain held mic must post down, show red while held and post up without a capture lease"
+    );
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn ordinary_input_red_a_guard_timed_hold_never_fires_without_capture() {
+    let start = Instant::now();
+    let mut rig = rex_input_rig_with_config(start, timed_config(false));
+    rig.start();
+    slow_loop(&mut rig, start, 0..=300);
+    rig.owner.push_key(16, true);
+    let held = slow_loop(&mut rig, start, 315..=900);
+    rig.owner.push_key(16, false);
+    let up = slow_loop(&mut rig, start, 915..=990);
+    assert!(!held.ready_seen && !up.ready_seen && !held.admitted_seen && !up.admitted_seen);
+    assert!(
+        rig.calls.borrow().is_empty(),
+        "timed tap/hold must stay gated on capture proof: {:?}",
+        rig.calls.borrow()
+    );
+    assert!(!rig.engine.output_down());
+    stop_owner(&mut rig);
+}
+
+// AIDEV-NOTE: intentional RED (review correction 1 and 3). Main pauses >50ms while the
+// real Actor keeps reading healthily. The queued key1 down is >50ms old at delivery and
+// must never activate; the already accepted held ordinary mic must NOT be released by
+// main-side starvation; a fresh later gesture works.
+#[test]
+fn ordinary_input_red_stale_backlog_healthy_actor_keeps_held_mic_and_rejects_old_down() {
+    let start = Instant::now();
+    let mut rig = rex_input_rig(start);
+    rig.start();
+    for tick in 0..=200 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.push_key(16, true);
+    for tick in 201..=230 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    assert_eq!(
+        rig.downs(),
+        1,
+        "precondition: mic accepted at normal cadence"
+    );
+    rig.owner.push_key(6, true);
+    for tick in 231..=300 {
+        rig.clock.set(start + ms(tick));
+        rig.owner.step();
+    }
+    let paused = rig.displays.diagnostics()["creator-micro"].clone();
+    assert!(
+        paused.last_failure.as_ref().is_none_or(|f| !f.active),
+        "precondition: Actor stayed healthy while main paused: {paused:?}"
+    );
+    let mut stale = 0;
+    for tick in 301..=340 {
+        stale += separated_tick(&mut rig, start, tick, 5).activations.len();
+    }
+    let mic_still_owned = rig.engine.output_down();
+    let calls_after_pause = rig
+        .calls
+        .borrow()
+        .iter()
+        .map(|(_, d)| *d)
+        .collect::<Vec<_>>();
+    rig.owner.push_key(6, false);
+    for tick in 341..=380 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.push_key(6, true);
+    let mut fresh = 0;
+    for tick in 381..=420 {
+        fresh += separated_tick(&mut rig, start, tick, 5).activations.len();
+    }
+    rig.owner.push_key(6, false);
+    rig.owner.push_key(16, false);
+    for tick in 421..=460 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    let all_calls = rig
+        .calls
+        .borrow()
+        .iter()
+        .map(|(_, d)| *d)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (
+            stale,
+            mic_still_owned,
+            calls_after_pause,
+            fresh,
+            all_calls,
+            rig.engine.output_down()
+        ),
+        (0, true, vec![true], 1, vec![true, false], false),
+        "(stale activations, mic owned after pause, posts after pause, fresh activations, posts, owned at end)"
+    );
+    stop_owner(&mut rig);
+}
+
+// Guard (must stay green before and after repair): a blocked output write stops Actor
+// reads; >50ms without host empty reads releases owned mic even though main keeps polling.
+#[test]
+fn ordinary_input_guard_blocked_write_actor_releases_owned_mic() {
+    let start = Instant::now();
+    let mut rig = rex_input_rig(start);
+    rig.start();
+    for tick in 0..=200 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.set_gate(Gate::Write, true);
+    rig.owner.push_key(16, true);
+    for tick in 201..=215 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    let accepted = rig.downs();
+    let writes = rig.owner.snapshot().write_reports;
+    for tick in 216..=320 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    let blocked = rig.owner.snapshot().write_reports == writes;
+    let released = !rig.engine.output_down();
+    let calls = rig
+        .calls
+        .borrow()
+        .iter()
+        .map(|(_, d)| *d)
+        .collect::<Vec<_>>();
+    rig.owner.set_gate(Gate::Write, false);
+    assert_eq!(
+        (accepted, blocked, released, calls),
+        (1, true, true, vec![true, false]),
+        "(mic accepted, write stayed blocked, owned output released, posts)"
+    );
+    stop_owner(&mut rig);
+}
+
+/// Delegating sink: identical real CreatorMicroDisplay, except the controller's
+/// separate transport_epoch query can be made unavailable (try-lock contention).
+struct EpochGate(
+    crate::creator_micro::CreatorMicroDisplay,
+    Rc<std::cell::Cell<bool>>,
+);
+impl DisplaySink for EpochGate {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    fn start_transport(&mut self) -> anyhow::Result<TransportStart> {
+        self.0.start_transport()
+    }
+    fn stop_transport(&mut self) {
+        self.0.stop_transport()
+    }
+    fn transport_epoch(&self) -> Option<crate::display::TransportEpoch> {
+        if self.1.get() {
+            None
+        } else {
+            self.0.transport_epoch()
+        }
+    }
+    fn publish(&mut self, plan: &RenderPlan) -> anyhow::Result<crate::display::PublishOutcome> {
+        self.0.publish(plan)
+    }
+    fn publish_feedback(
+        &mut self,
+        plan: &RenderPlan,
+        feedback: &BTreeMap<crate::device::Address, crate::device::Treatment>,
+    ) -> anyhow::Result<crate::display::PublishOutcome> {
+        self.0.publish_feedback(plan, feedback)
+    }
+    fn diagnostics(&self) -> crate::display::DeviceObservation {
+        self.0.diagnostics()
+    }
+    fn poll_input_batch(
+        &mut self,
+        mode: InputPollMode,
+        budget: InputPollBudget,
+    ) -> anyhow::Result<InputBatch> {
+        self.0.poll_input_batch(mode, budget)
+    }
+}
+
+// AIDEV-NOTE: review fix 2 RED. Real Endpoint -> frontend bounded delivery across a
+// selector epoch boundary while the controller's epoch query is unavailable: the
+// Actor's NEW-epoch liveness must never renew the OLD-epoch ownership cache.
+#[test]
+fn ordinary_review_new_epoch_liveness_never_renews_old_epoch_cache() {
+    let start = Instant::now();
+    let (display, owner) = creator(device_config(), start, FakeContext::new()).unwrap();
+    let unavailable = Rc::new(std::cell::Cell::new(false));
+    let mut rig = rex_input_rig(start);
+    rig.owner = owner;
+    rig.clock = rig.owner.clock();
+    rig.displays = DisplaySet::new(vec![Box::new(EpochGate(display, unavailable.clone()))]);
+    rig.start();
+    for tick in 0..=200 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    let old_epoch = rig.turns.epochs["creator-micro"];
+    let cached = rig.turns.live["creator-micro"];
+    // Old-epoch key record queued AHEAD of a selector boundary; owner then reads
+    // both and keeps reading healthily in its NEW epoch.
+    rig.owner.push_key(6, true);
+    rig.owner.push_selector(1, 6);
+    unavailable.set(true);
+    for tick in 201..=206 {
+        rig.clock.set(start + ms(tick));
+        rig.owner.step();
+    }
+    assert_ne!(
+        rig.displays.diagnostics()["creator-micro"]
+            .layer
+            .as_ref()
+            .unwrap()
+            .position,
+        Some(3),
+        "precondition: owner already in the new selector epoch"
+    );
+    let mut activations = 0;
+    let mut renewed = None;
+    for tick in 207..=230 {
+        rig.clock.set(start + ms(tick));
+        rig.owner.step();
+        let now = rig.clock.now();
+        // Bounded delivery: one record per poll keeps old records ahead.
+        activations += rig
+            .turns
+            .service_transports(
+                &mut rig.engine,
+                &mut rig.displays,
+                vec![],
+                InputPollBudget {
+                    deadline: now + ms(5),
+                    max_raw_frames: 1,
+                },
+                || now,
+                false,
+            )
+            .activations
+            .len();
+        assert_eq!(
+            rig.turns.epochs["creator-micro"], old_epoch,
+            "controller epoch unavailable"
+        );
+        if let Some(at) = rig.turns.live.get("creator-micro")
+            && *at > cached
+        {
+            renewed.get_or_insert(tick);
+        }
+    }
+    assert_eq!(
+        (renewed, activations),
+        (None, 0),
+        "new-epoch owner liveness must not renew the old-epoch cache or grant authority"
+    );
+    // Matching evidence recovers only through ordered Reset and physical release.
+    unavailable.set(false);
+    for tick in 231..=300 {
+        activations += separated_tick(&mut rig, start, tick, 5).activations.len();
+    }
+    assert_eq!(activations, 0, "held key across the boundary never replays");
+    rig.owner.push_key(6, false);
+    for tick in 301..=340 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.push_key(6, true);
+    for tick in 341..=380 {
+        activations += separated_tick(&mut rig, start, tick, 5).activations.len();
+    }
+    assert!(
+        rig.displays.diagnostics()["creator-micro"]
+            .layer
+            .as_ref()
+            .unwrap()
+            .position
+            == Some(6),
+        "new selector observed"
+    );
+    // Layer 6 is the 'test' layer: key1 binding member test/6 has binding key1.
+    assert_eq!(
+        activations, 1,
+        "fresh press after release navigates in the new epoch"
+    );
+    stop_owner(&mut rig);
 }

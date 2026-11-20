@@ -5,6 +5,7 @@ use crate::display::{
     CaptureClaim, CaptureConsume, CaptureEvidence, CaptureId, CaptureReject, CaptureRequest,
     CaptureRequestOutcome, CaptureToken, TransportEpoch,
 };
+use crate::input_diagnostics::{self as diag, Code};
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64},
@@ -33,7 +34,7 @@ impl CapturePhase {
 pub(super) struct Record {
     pub epoch: TransportEpoch,
     pub connection_lost: bool,
-    seq: u64,
+    pub(super) seq: u64,
     pub frame: Option<TimedFrame>,
 }
 
@@ -61,6 +62,15 @@ struct Shared {
     partial: bool,
     continuity: InputContinuity,
 }
+impl Shared {
+    fn diagnostic_context(&self) -> diag::Context {
+        diag::Context {
+            epoch: Some(self.epoch),
+            frontier: Some(self.frontier),
+            ..Default::default()
+        }
+    }
+}
 
 pub(super) struct Delivery {
     pub records: Vec<Record>,
@@ -68,6 +78,9 @@ pub(super) struct Delivery {
     pub fault: bool,
     pub partial: bool,
     pub continuity: InputContinuity,
+    /// Same-lock snapshot of the owner's CURRENT epoch and its last exhausted
+    /// empty read. None on contention. Never used to relabel delivered records.
+    pub liveness: Option<(TransportEpoch, Instant)>,
 }
 
 #[derive(Clone)]
@@ -78,6 +91,7 @@ pub(super) struct Endpoint {
 
 impl Endpoint {
     fn counter_fault(&self, s: &mut Shared, now: Instant) {
+        diag::emit(Code::CounterExhausted, s.diagnostic_context(), 0, 0);
         self.stop();
         s.capture = None;
         s.observation.connectivity = Connectivity::Disconnected;
@@ -299,6 +313,7 @@ impl Endpoint {
                 fault: false,
                 partial: false,
                 continuity: InputContinuity::Unknown,
+                liveness: None,
             };
         };
         let fault = s.overflow.is_some();
@@ -319,6 +334,7 @@ impl Endpoint {
             fault,
             partial: s.partial,
             continuity: s.continuity,
+            liveness: s.last_empty.map(|at| (s.epoch, at)),
         }
     }
     pub fn submit(
@@ -600,6 +616,15 @@ impl Actor {
                 s.quarantined &= !bit;
             }
             if pressed && s.quarantined & bit != 0 {
+                diag::emit(
+                    Code::ActorQuarantined,
+                    diag::Context {
+                        slot: bit.trailing_zeros() as u8 + 6,
+                        ..s.diagnostic_context()
+                    },
+                    u16::from(pressed),
+                    0,
+                );
                 return;
             }
         }
@@ -611,6 +636,12 @@ impl Actor {
             return;
         }
         if s.events.len() >= EVENT_CAP {
+            diag::emit(
+                Code::EventOverflow,
+                s.diagnostic_context(),
+                0,
+                s.events.len() as u64,
+            );
             s.capture = None;
             s.continuity = InputContinuity::Lost;
             let Some(seq) = s.frontier.checked_add(1) else {
@@ -641,6 +672,17 @@ impl Actor {
         };
         s.frontier = seq;
         let epoch = s.epoch;
+        if let Some((bit, pressed)) = key {
+            diag::emit(
+                Code::ActorEnqueued,
+                diag::Context {
+                    slot: bit.trailing_zeros() as u8 + 6,
+                    ..s.diagnostic_context()
+                },
+                u16::from(pressed),
+                0,
+            );
+        }
         s.events.push_back(Record {
             epoch,
             seq,
@@ -649,9 +691,17 @@ impl Actor {
         });
     }
     fn fail(&mut self, code: DiagnosticCode, now: Instant) {
+        self.fail_detail(code, now, None);
+    }
+    fn fail_detail(&mut self, code: DiagnosticCode, now: Instant, detail: Option<(Code, u64)>) {
         self.blocked_write = None;
         {
             let mut s = self.endpoint.shared.lock().unwrap();
+            if let Some((cause, value)) = detail {
+                diag::emit(cause, s.diagnostic_context(), 0, value);
+            } else if code == DiagnosticCode::OutputFailed {
+                diag::emit(Code::OutputFault, s.diagnostic_context(), 0, 0);
+            }
             s.capture = None;
             s.last_empty = None;
             s.quarantined |= s.held;
@@ -676,6 +726,9 @@ impl Actor {
         self.enqueue_record(None, true);
         self.closing = true;
         self.retry_at = Some(now + RETRY);
+    }
+    fn input_fault(&mut self, cause: Code, now: Instant, value: u64) {
+        self.fail_detail(DiagnosticCode::InputFailed, now, Some((cause, value)));
     }
     fn step(&mut self, now: Instant) -> bool {
         {
@@ -820,6 +873,16 @@ impl Actor {
                     let absent = error.downcast_ref::<TransportContext>()
                         == Some(&TransportContext::ExpectedAbsence);
                     let mut s = self.endpoint.shared.lock().unwrap();
+                    diag::emit(
+                        if absent {
+                            Code::OpenAbsent
+                        } else {
+                            Code::OpenFailed
+                        },
+                        s.diagnostic_context(),
+                        0,
+                        0,
+                    );
                     s.observation.connectivity = if absent {
                         Connectivity::Disconnected
                     } else {
@@ -908,7 +971,7 @@ impl Actor {
             return false;
         }
         if self.required.as_ref().is_some_and(|r| now >= r.deadline) {
-            self.fail(DiagnosticCode::InputFailed, now);
+            self.input_fault(Code::StatusTimeout, now, 0);
             return false;
         }
         if self.blocked_write.is_some() && self.output.is_some() {
@@ -942,18 +1005,22 @@ impl Actor {
                 match pad.dev.actor_read(&mut bytes) {
                     Poll::Pending => return false,
                     Poll::Ready(Err(_)) => {
-                        self.fail(DiagnosticCode::InputFailed, now);
+                        self.input_fault(Code::ReadError, now, 0);
                         return false;
                     }
-                    Poll::Ready(Ok(n)) if n <= REPORT_SIZE => pad.ingest_report(&bytes[..n]),
-                    _ => {
-                        self.fail(DiagnosticCode::InputFailed, now);
+                    Poll::Ready(Ok(n)) if n <= REPORT_SIZE => {
+                        diag::read_progress(n == 0);
+                        pad.ingest_report(&bytes[..n])
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.input_fault(Code::InvalidReadLength, now, n as u64);
                         return false;
                     }
                 }
             };
             if pad.acc.len() > ACC_CAP {
-                self.fail(DiagnosticCode::InputFailed, now);
+                let size = pad.acc.len() as u64;
+                self.input_fault(Code::AccumulatorBound, now, size);
                 return false;
             }
             self.endpoint.shared.lock().unwrap().partial = !pad.acc.trim().is_empty();
@@ -965,7 +1032,7 @@ impl Actor {
             }
             match step.frame {
                 Err(_) => {
-                    self.fail(DiagnosticCode::InputFailed, now);
+                    self.input_fault(Code::ParserError, now, 0);
                     return false;
                 }
                 Ok(Some(frame)) => self.frame(frame),
@@ -982,8 +1049,27 @@ impl Actor {
                 let gap = s.last_empty.is_some_and(|old| {
                     at < old || at.duration_since(old) > Duration::from_millis(50)
                 });
+                let previous_empty = s.last_empty;
                 s.last_empty = Some(at);
                 if gap {
+                    if let Some(old) = previous_empty {
+                        diag::emit(
+                            if at < old {
+                                Code::BackwardsGap
+                            } else {
+                                Code::EmptyReadGap
+                            },
+                            s.diagnostic_context(),
+                            0,
+                            (if at < old {
+                                old.duration_since(at)
+                            } else {
+                                at.duration_since(old)
+                            })
+                            .as_millis()
+                            .min(u64::MAX as u128) as u64,
+                        );
+                    }
                     s.capture = None;
                     s.continuity = InputContinuity::Lost;
                     s.quarantined |= s.held;
@@ -1039,6 +1125,9 @@ impl Actor {
                         backlog: false,
                         continuity: InputContinuity::Continuous,
                     }));
+                    if let Some(CapturePhase::Ready(evidence)) = s.capture {
+                        diag::timing::ready(evidence);
+                    }
                 }
             }
             if self.closing || step.empty {
@@ -1210,6 +1299,28 @@ impl Actor {
     }
     fn frame(&mut self, frame: TimedFrame) {
         let value = &frame.value;
+        if diag::enabled() && value.get("m").and_then(Value::as_str) == Some("v.oai.hid") {
+            let slot = value
+                .pointer("/p/k")
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("AG"))
+                .and_then(|s| s.parse::<u8>().ok())
+                .filter(|id| (6..=18).contains(id))
+                .unwrap_or(0);
+            if let Ok(s) = self.endpoint.shared.try_lock() {
+                diag::emit(
+                    Code::ActorKey,
+                    diag::Context {
+                        slot,
+                        ..s.diagnostic_context()
+                    },
+                    u16::from(value.pointer("/p/act").and_then(Value::as_u64) == Some(1)),
+                    u64::from(self.required.is_some()),
+                );
+            } else {
+                diag::lost();
+            }
+        }
         if value.get("m").is_none()
             && let Some(reply) = self
                 .optional
@@ -1253,7 +1364,7 @@ impl Actor {
                 || value.get("method").is_some_and(|m| m != "device.status")
                 || selector.is_none()
             {
-                self.fail(DiagnosticCode::InputFailed, frame.observed_at);
+                self.input_fault(Code::BadStatusReply, frame.observed_at, 0);
                 return;
             }
             self.required = None;
@@ -1303,6 +1414,12 @@ impl Actor {
                 s.continuity = InputContinuity::Reset;
             }
             s.observation.connectivity = Connectivity::Connected;
+            diag::emit(
+                Code::Connected,
+                s.diagnostic_context(),
+                0,
+                (u64::from(profile) << 16) | u64::from(position),
+            );
             s.observation.observed_at = Some(at);
             s.observation.layer = Some(ObservedLayer {
                 name: None,

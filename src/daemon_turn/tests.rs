@@ -172,12 +172,25 @@ impl DisplaySink for Actor {
             }],
             _ => vec![],
         };
+        // Ordinary-trust metadata a real owner supplies: same-snapshot liveness and
+        // original receipts for every down. Epoch contention supplies neither.
+        let epoch = self.transport_epoch();
+        let mut downs = crate::display::DownReceipts::default();
+        if epoch.is_some() {
+            for event in &events {
+                if matches!(event, DeviceEvent::Key { pressed: true, .. }) {
+                    downs.record(self.at.get());
+                }
+            }
+        }
         Ok(InputBatch {
             events,
             drained: false,
             continuity: InputContinuity::Continuous,
-            transport_epoch: self.transport_epoch(),
+            transport_epoch: epoch,
             event_frontier: Some(0),
+            liveness: epoch.map(|epoch| (epoch, self.at.get())),
+            downs,
             ..Default::default()
         })
     }

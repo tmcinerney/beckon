@@ -10,6 +10,422 @@ use std::{
     },
 };
 struct Store(Cell<usize>);
+
+#[test]
+fn admission_timing_c2_actual_state_fake_clock_preserves_wakes_and_marks_never_ready() {
+    use beckon::{
+        display::{
+            CaptureRequest, CaptureRequestOutcome, DeviceEvent, DisplaySink, InputBatch,
+            InputContinuity, InputPollMode, PublishOutcome, TransportEpoch,
+        },
+        input_diagnostics::{Capture, Code},
+    };
+    let rig = NavigationRig::new();
+    for (lag_ms, lost) in [(15, false), (0, false), (15, true)] {
+        let mut decisions = vec![];
+        for enabled in [false, true] {
+            let capture = enabled.then(Capture::start);
+            let start = Instant::now();
+            let time = Rc::new(Cell::new(start));
+            let down = Rc::new(Cell::new(false));
+            let requests = Rc::new(RefCell::new(vec![]));
+            struct Ledger {
+                inner: NavigationLedger,
+                time: Rc<Cell<Instant>>,
+            }
+            impl BindingStore for Ledger {
+                fn load(&self) -> Result<Option<beckon::core::BindingState>> {
+                    self.time.set(self.time.get() + Duration::from_millis(12));
+                    self.inner.load()
+                }
+                fn save(&self, _: &beckon::core::BindingState) -> Result<()> {
+                    panic!("read-only timing fixture")
+                }
+            }
+            struct Sink {
+                down: Rc<Cell<bool>>,
+                requests: Rc<RefCell<Vec<CaptureRequest>>>,
+                lost: bool,
+            }
+            impl DisplaySink for Sink {
+                fn id(&self) -> &str {
+                    "pad"
+                }
+                fn publish(&mut self, _: &beckon::render::RenderPlan) -> Result<PublishOutcome> {
+                    Ok(PublishOutcome::Unchanged)
+                }
+                fn transport_epoch(&self) -> Option<TransportEpoch> {
+                    Some(TransportEpoch {
+                        actor: 51,
+                        connection: 1,
+                        selector: 1,
+                    })
+                }
+                fn poll_input_batch(
+                    &mut self,
+                    _: InputPollMode,
+                    _: InputPollBudget,
+                ) -> Result<InputBatch> {
+                    Ok(InputBatch {
+                        events: if self.down.get() {
+                            vec![DeviceEvent::Key {
+                                address: "pad:6".to_string().try_into().unwrap(),
+                                pressed: true,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        continuity: if self.down.get() && self.lost {
+                            InputContinuity::Lost
+                        } else {
+                            InputContinuity::Continuous
+                        },
+                        transport_epoch: self.transport_epoch(),
+                        event_frontier: Some(if self.down.get() { 77 } else { 0 }),
+                        ..Default::default()
+                    })
+                }
+                fn request_capture(&mut self, r: CaptureRequest) -> CaptureRequestOutcome {
+                    self.requests.borrow_mut().push(r);
+                    CaptureRequestOutcome::Pending
+                }
+                // This component never produces Ready; do not fabricate evidence.
+            }
+            let config = rig.state.config.clone();
+            let poster = NavigationPoster::default();
+            let engine = Switches::new(&config.devices, poster.clone()).unwrap();
+            let jobs = SourceJobs::spawn(|| |_: SourceWork, _| Ok(SourceResult::Executed)).unwrap();
+            let mut state = State::new(
+                config,
+                engine,
+                DisplaySet::new(vec![Box::new(Sink {
+                    down: down.clone(),
+                    requests: requests.clone(),
+                    lost,
+                })]),
+                jobs,
+                Ledger {
+                    inner: rig.state.store.clone(),
+                    time: time.clone(),
+                },
+            )
+            .unwrap();
+            state
+                .refresh_due
+                .insert("fixture".into(), start + Duration::from_secs(60));
+            let first = state.step_with_clock(&rig.listener, vec![], || time.get());
+            time.set(first + Duration::from_millis(lag_ms));
+            down.set(true);
+            let second = state.step_with_clock(&rig.listener, vec![], || time.get());
+            assert!(state.pending.is_none());
+            assert!(poster.calls.borrow().is_empty());
+            decisions.push((
+                first.duration_since(start),
+                second.duration_since(start),
+                requests
+                    .borrow()
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.id.sequence,
+                            r.requested_at.duration_since(start),
+                            r.expires_at.duration_since(start),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            if let Some(capture) = capture {
+                let records = capture.records();
+                let get = |code| records.iter().find(|r| r.code == code).unwrap();
+                if lost {
+                    let unknown = get(Code::TimingUnknown);
+                    assert_eq!(unknown.context.frontier, Some(77));
+                    assert_eq!(unknown.extra[..2], [None, None]);
+                    assert_eq!(
+                        unknown.value, 8,
+                        "lost batch without Reset cannot attribute old request history"
+                    );
+                } else {
+                    let request = get(Code::TimingRequest);
+                    let issue = get(Code::TimingIssue);
+                    let wake = get(Code::TimingWake);
+                    let ready = get(Code::TimingReady);
+                    assert_eq!(request.value, 1);
+                    assert_eq!(request.context.frontier, Some(77));
+                    assert_eq!(
+                        request.extra[2].unwrap() - request.extra[0].unwrap(),
+                        10_000
+                    );
+                    assert_eq!(issue.extra[1].unwrap() - issue.extra[0].unwrap(), 12_000);
+                    assert_eq!(wake.extra[0].unwrap() - issue.extra[2].unwrap(), 5_000);
+                    assert_eq!(
+                        wake.extra[1].unwrap() - wake.extra[0].unwrap(),
+                        lag_ms * 1_000
+                    );
+                    assert_eq!(ready.value, 1);
+                    assert_eq!(&ready.extra[..2], &[None, None]);
+                    assert_eq!(
+                        get(Code::TimingAdmission).value,
+                        if lag_ms == 0 { 3 } else { 2 }
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            decisions[0], decisions[1],
+            "enabled diagnostics cannot change actual State wake/request/control decisions"
+        );
+    }
+}
+
+#[test]
+fn admission_rearm_actual_state_requests_capture_after_sample_work_not_before_it() {
+    use beckon::display::{
+        CaptureRequest, CaptureRequestOutcome, DisplaySink, InputBatch, InputContinuity,
+        InputPollMode, PublishOutcome, TransportEpoch,
+    };
+    let rig = NavigationRig::new();
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    struct Ledger {
+        inner: NavigationLedger,
+        order: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl BindingStore for Ledger {
+        fn load(&self) -> Result<Option<beckon::core::BindingState>> {
+            self.order.borrow_mut().push("sample");
+            self.inner.load()
+        }
+        fn save(&self, _: &beckon::core::BindingState) -> Result<()> {
+            panic!("sample cannot write")
+        }
+    }
+    struct Sink(Rc<RefCell<Vec<&'static str>>>);
+    impl DisplaySink for Sink {
+        fn id(&self) -> &str {
+            "pad"
+        }
+        fn publish(&mut self, _: &beckon::render::RenderPlan) -> Result<PublishOutcome> {
+            self.0.borrow_mut().push("publish");
+            Ok(PublishOutcome::Unchanged)
+        }
+        fn transport_epoch(&self) -> Option<TransportEpoch> {
+            Some(TransportEpoch {
+                actor: 1,
+                connection: 1,
+                selector: 1,
+            })
+        }
+        fn poll_input_batch(&mut self, _: InputPollMode, _: InputPollBudget) -> Result<InputBatch> {
+            self.0.borrow_mut().push("poll");
+            Ok(InputBatch {
+                continuity: InputContinuity::Continuous,
+                transport_epoch: self.transport_epoch(),
+                event_frontier: Some(0),
+                ..Default::default()
+            })
+        }
+        fn request_capture(&mut self, _: CaptureRequest) -> CaptureRequestOutcome {
+            self.0.borrow_mut().push("request");
+            CaptureRequestOutcome::Pending
+        }
+    }
+    for busy in [false, true] {
+        order.borrow_mut().clear();
+        let config = rig.state.config.clone();
+        let switches = Switches::new(&config.devices, NavigationPoster::default()).unwrap();
+        let (release, gate) = mpsc::channel();
+        let jobs = SourceJobs::spawn(move || {
+            move |_: SourceWork, _| {
+                let _ = gate.recv();
+                Ok(SourceResult::Executed)
+            }
+        })
+        .unwrap();
+        let mut state = State::new(
+            config,
+            switches,
+            DisplaySet::new(vec![Box::new(Sink(order.clone()))]),
+            jobs,
+            Ledger {
+                inner: rig.state.store.clone(),
+                order: order.clone(),
+            },
+        )
+        .unwrap();
+        state
+            .refresh_due
+            .insert("fixture".into(), Instant::now() + Duration::from_secs(60));
+        if busy {
+            state
+                .submit(
+                    SourceWork::Commands(state.config.clone(), vec![]),
+                    Pending::Metadata,
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        let wake = state.step(&rig.listener, vec![]);
+        let calls = order.borrow();
+        let request = calls.iter().position(|op| *op == "request").unwrap();
+        let sample = calls.iter().position(|op| *op == "sample").unwrap();
+        assert!(
+            request > sample,
+            "actual State must not spend a10ms capture lease inside its own unbudgeted sampling work: {calls:?}"
+        );
+        assert_eq!(
+            state.jobs.is_busy(),
+            busy,
+            "capture scheduling must not wait for/replace a source worker"
+        );
+        assert!(wake <= Instant::now() + Duration::from_millis(10));
+        if busy {
+            release.send(()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn diagnostics_actual_state_submission_and_rejection_emit_typed_phases() {
+    use beckon::input_diagnostics::{Capture, Code};
+    let capture = Capture::start();
+    let mut rig = NavigationRig::new();
+    rig.step(&[("pad:6", true)]);
+    let records = capture.records();
+    for code in [
+        Code::ControllerAccepted,
+        Code::StateValidate,
+        Code::StatePrepare,
+        Code::StateLedger,
+        Code::StateTarget,
+        Code::StateSubmit,
+        Code::JobSubmitted,
+    ] {
+        assert!(
+            records.iter().any(|r| r.code == code),
+            "missing actual stage {code:?}: {records:?}"
+        );
+    }
+    assert!(matches!(
+        rig.state.pending,
+        Some((_, Pending::Navigation { .. }))
+    ));
+    drop(rig);
+    let mut rig = NavigationRig::new();
+    let activation = rig.activation_at(Instant::now());
+    rig.state.config.sources.clear();
+    assert!(rig.state.navigate_input(activation).is_err());
+    assert!(
+        capture
+            .records()
+            .iter()
+            .any(|r| r.code == Code::StateRejected)
+    );
+}
+
+#[test]
+fn diagnostics_blocked_writer_does_not_block_actual_state_navigation_submission() {
+    let capture = beckon::input_diagnostics::Capture::start();
+    let mut rig = NavigationRig::new();
+    capture.with_blocked_writer(|| rig.step(&[("pad:6", true)]));
+    assert!(matches!(
+        rig.state.pending,
+        Some((_, Pending::Navigation { .. }))
+    ));
+    assert!(matches!(
+        rig.seen.recv_timeout(Duration::from_secs(2)).unwrap(),
+        SourceWork::Commands(_, _)
+    ));
+    assert!(capture.dropped() > 0);
+    assert!(rig.poster.calls.borrow().is_empty());
+}
+
+#[test]
+fn diagnostics_actual_navigation_job_completion_failure_and_timeout_use_job_identity() {
+    use beckon::input_diagnostics::{Capture, Code};
+    for expected in [
+        Code::JobSuccess,
+        Code::JobFailed,
+        Code::JobTimedOut,
+        Code::JobStopped,
+    ] {
+        let capture = Capture::start();
+        let mut rig = NavigationRig::new();
+        if expected == Code::JobFailed {
+            rig.state.jobs =
+                SourceJobs::spawn(|| |_: SourceWork, _| Err("private-source-error".to_string()))
+                    .unwrap();
+        }
+        if expected == Code::JobStopped {
+            rig.state.jobs = SourceJobs::spawn(|| {
+                |_: SourceWork, _| -> Result<SourceResult, String> {
+                    panic!("expected isolated worker stop")
+                }
+            })
+            .unwrap();
+        }
+        rig.step(&[("pad:6", true)]);
+        let mut records = capture.records();
+        let submitted = *records
+            .iter()
+            .find(|r| r.code == Code::JobSubmitted)
+            .unwrap();
+        if expected == Code::JobSuccess {
+            rig.release.send(()).unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        while rig.state.pending.is_some() {
+            rig.state.complete(if expected == Code::JobTimedOut {
+                Instant::now() + Duration::from_secs(2)
+            } else {
+                Instant::now()
+            });
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        records.extend(capture.records());
+        let outcome = records
+            .iter()
+            .find(|r| r.code == expected)
+            .unwrap_or_else(|| panic!("missing {expected:?}: {records:?}"));
+        assert_eq!(outcome.value, submitted.value);
+        assert!(!format!("{records:?}").contains("private-source-error"));
+    }
+}
+
+#[test]
+fn diagnostics_actual_cleanup_failure_and_recovery_are_not_posting_success() {
+    use beckon::input_diagnostics::{Capture, Code};
+    let capture = Capture::start();
+    let mut rig = NavigationRig::new();
+    rig.poster.allow.set(true);
+    let address = "pad:16".to_string().try_into().unwrap();
+    rig.state
+        .switches
+        .event(&address, true, Instant::now())
+        .unwrap();
+    rig.poster.fail_up.set(true);
+    assert!(
+        rig.state
+            .switches
+            .event(&address, false, Instant::now())
+            .is_err()
+    );
+    assert!(
+        capture
+            .records()
+            .iter()
+            .any(|r| r.code == Code::CleanupPending)
+    );
+    rig.poster.fail_up.set(false);
+    rig.step(&[]);
+    assert!(
+        capture
+            .records()
+            .iter()
+            .any(|r| r.code == Code::CleanupSuccess)
+    );
+    assert!(!rig.state.switches.output_down());
+}
 impl BindingStore for Store {
     fn load(&self) -> Result<Option<beckon::core::BindingState>> {
         self.0.set(self.0.get() + 1);
@@ -53,6 +469,406 @@ fn fixture_config_in(parent: &std::path::Path, _name: &str) -> (std::path::PathB
 fn cleanup(root: std::path::PathBuf) {
     std::fs::remove_file(root.join("config.toml")).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+#[derive(Clone)]
+struct NavigationLedger(Rc<RefCell<beckon::core::BindingState>>);
+impl BindingStore for NavigationLedger {
+    fn load(&self) -> Result<Option<beckon::core::BindingState>> {
+        Ok(Some(self.0.borrow().clone()))
+    }
+    fn save(&self, _: &beckon::core::BindingState) -> Result<()> {
+        panic!("physical navigation must not reconcile/save the ledger")
+    }
+}
+#[derive(Clone, Default)]
+struct NavigationPoster {
+    calls: Rc<RefCell<Vec<bool>>>,
+    allow: Rc<Cell<bool>>,
+    fail_up: Rc<Cell<bool>>,
+}
+impl Emitter for NavigationPoster {
+    fn emit(&mut self, _: &beckon::chord::Chord, down: bool) -> Result<()> {
+        assert!(self.allow.get(), "navigation-only must never post a chord");
+        self.calls.borrow_mut().push(down);
+        if !down && self.fail_up.get() {
+            bail!("fixture release debt")
+        }
+        Ok(())
+    }
+}
+struct NavigationRig {
+    state: State<NavigationPoster, NavigationLedger>,
+    listener: UnixListener,
+    seen: mpsc::Receiver<SourceWork>,
+    release: mpsc::Sender<()>,
+    root: std::path::PathBuf,
+    poster: NavigationPoster,
+}
+impl NavigationRig {
+    fn new() -> Self {
+        let (root, mut config) = fixture_config("physical-navigation");
+        config.bindings = vec!["key1".into(), "key2".into()];
+        config.display.keys = config
+            .bindings
+            .iter()
+            .map(|id| beckon::render::KeyDisplay {
+                id: id.clone(),
+                color: "#123456".parse().unwrap(),
+            })
+            .collect();
+        config.sources = vec![beckon::config::AgentSourceConfig {
+            id: "fixture".into(),
+            list: vec!["not-executed".into()],
+            focus: vec![],
+            activate: vec![],
+            identity: None,
+            refresh_ms: 1000,
+        }];
+        config.devices=vec![beckon::device::DeviceConfig{id:"pad".into(),path:"private-navigation-fixture.toml".into(),definition:toml::from_str("adapter='test'\n[keys.left]\nmembers=['pad:6']\nbinding='key1'\n[keys.right]\nmembers=['pad:7']\nbinding='key2'\n[keys.mic]\nmembers=['pad:16']\naction='mic'\n[actions.mic]\nkind='chord'\nkeys=['ctrl','opt','d']\nmode='hold'").unwrap()}];
+        let ledger = NavigationLedger(Rc::new(RefCell::new(beckon::core::BindingState {
+            state_version: beckon::core::STATE_VERSION,
+            bindings: (1..=2)
+                .map(|i| beckon::core::Binding {
+                    source: "fixture".into(),
+                    session: "scope".into(),
+                    pane_id: format!("pane-{i}"),
+                    key: format!("key{i}"),
+                })
+                .collect(),
+        })));
+        let (sent, seen) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let jobs = SourceJobs::spawn(move || {
+            move |work: SourceWork, _| {
+                sent.send(work).unwrap();
+                gate.recv().unwrap();
+                Ok(SourceResult::Executed)
+            }
+        })
+        .unwrap();
+        let poster = NavigationPoster::default();
+        let engine = Switches::new(&config.devices, poster.clone()).unwrap();
+        let mut state = State::new(config, engine, DisplaySet::default(), jobs, ledger).unwrap();
+        state
+            .refresh_due
+            .insert("fixture".into(), Instant::now() + Duration::from_secs(60));
+        let now = Instant::now();
+        let mut source = beckon::source_observation::SourceObservation::unknown("fixture");
+        source.availability = beckon::source_observation::SourceAvailability::Available;
+        source.observed_at = Some(now);
+        source.last_success = Some(now);
+        source.observed_sessions.insert("scope".into());
+        source.agents=(1..=2).map(|i|beckon::source_observation::AgentObservation{agent:serde_json::from_value(serde_json::json!({"source":"fixture","session":"scope","pane_id":format!("pane-{i}"),"agent_status":"idle","focused":false})).unwrap(),available:true,observed_at:now,title:None,title_at:None,scope_title:None,scope_title_at:None}).collect();
+        state.sources.apply(vec![source]);
+        let listener = UnixListener::bind(root.join("fixture.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut rig = Self {
+            state,
+            listener,
+            seen,
+            release,
+            root,
+            poster,
+        };
+        rig.step(&[]);
+        rig
+    }
+    fn batch(edges: &[(&str, bool)]) -> DeviceInputBatch {
+        DeviceInputBatch {
+            device: "pad".into(),
+            completed_at: Instant::now(),
+            failure: None,
+            batch: beckon::display::InputBatch {
+                events: edges
+                    .iter()
+                    .map(|(address, pressed)| beckon::display::DeviceEvent::Key {
+                        address: address.to_string().try_into().unwrap(),
+                        pressed: *pressed,
+                    })
+                    .collect(),
+                drained: true,
+                continuity: beckon::display::InputContinuity::Continuous,
+                ..Default::default()
+            },
+        }
+    }
+    fn step(&mut self, edges: &[(&str, bool)]) {
+        self.state.step(&self.listener, vec![Self::batch(edges)]);
+    }
+    fn activation_at(&mut self, at: Instant) -> BindingActivation {
+        let mut batch = Self::batch(&[("pad:6", true)]);
+        batch.completed_at = at;
+        let mut outcome = self.state.turns.service_transports(
+            &mut self.state.switches,
+            &mut self.state.displays,
+            vec![batch],
+            InputPollBudget {
+                deadline: at + Duration::from_millis(5),
+                max_raw_frames: 128,
+            },
+            || at,
+            false,
+        );
+        assert_eq!(
+            outcome.activations.len(),
+            1,
+            "actual controller must accept the physical binding fixture"
+        );
+        outcome.activations.remove(0)
+    }
+}
+impl Drop for NavigationRig {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+        std::fs::remove_file(self.root.join("fixture.sock")).unwrap();
+        cleanup(self.root.clone());
+    }
+}
+
+#[test]
+fn navigation_r1_actual_state_submits_once_for_its_held_binding_only_trigger() {
+    let mut rig = NavigationRig::new();
+    rig.step(&[("pad:6", true)]);
+    assert!(
+        rig.state
+            .switches
+            .held_for(&"pad:6".to_string().try_into().unwrap())
+    );
+    assert!(!rig.state.switches.output_down());
+    assert!(
+        matches!(rig.state.pending, Some((_, Pending::Navigation { .. }))),
+        "accepted controller binding down must reach actual State source submission while its trigger is held"
+    );
+    let SourceWork::Commands(config, commands) =
+        rig.seen.recv_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("navigation must not dispatch a source refresh")
+    };
+    assert_eq!(config.sources[0].id, "fixture");
+    assert_eq!(commands.len(), 1);
+    let SourceCommand::Navigate {
+        reference,
+        key,
+        confirm,
+    } = &commands[0]
+    else {
+        panic!("physical input must submit Navigate only")
+    };
+    assert_eq!(
+        (
+            reference.source.as_str(),
+            reference.session.as_str(),
+            reference.pane_id.as_str(),
+            key.as_str()
+        ),
+        ("fixture", "scope", "pane-1", "key1")
+    );
+    assert!(confirm.is_none());
+    assert!(rig.poster.calls.borrow().is_empty());
+    assert!(
+        rig.state.sources.take_commands().is_empty(),
+        "no binding-token reconcile or metadata command staging"
+    );
+    rig.step(&[("pad:6", true)]);
+    rig.step(&[("pad:6", false)]);
+    rig.step(&[]);
+    assert!(
+        rig.seen.try_recv().is_err(),
+        "repeat/release must not replay navigation"
+    );
+}
+
+#[test]
+fn navigation_r1_mic_and_other_binding_hold_still_block_without_release_replay() {
+    for conflict in ["pad:16", "pad:7"] {
+        let mut rig = NavigationRig::new();
+        rig.poster.allow.set(true);
+        rig.step(&[(conflict, true), ("pad:6", true)]);
+        assert!(
+            rig.state.pending.is_none(),
+            "{conflict}: only the trigger, not another held control, can be exempt"
+        );
+        assert!(rig.seen.try_recv().is_err());
+        rig.step(&[(conflict, false), ("pad:6", false)]);
+        rig.step(&[]);
+        assert!(
+            rig.seen.try_recv().is_err(),
+            "release cannot retry the rejected activation"
+        );
+        assert!(!rig.state.switches.output_down());
+        rig.step(&[("pad:6", true)]);
+        assert!(
+            matches!(rig.state.pending, Some((_, Pending::Navigation { .. }))),
+            "fresh input after real release must work"
+        );
+        assert!(rig.state.sources.take_commands().is_empty());
+    }
+}
+
+#[test]
+fn navigation_r1_ipc_key_string_cannot_use_the_physical_trigger_exception() {
+    let mut rig = NavigationRig::new();
+    let activation = rig.activation_at(Instant::now());
+    assert!(
+        rig.state
+            .request(
+                999,
+                Request::FocusKey { key: "key1".into() },
+                Instant::now()
+            )
+            .is_err()
+    );
+    assert!(rig.state.pending.is_none());
+    assert!(rig.seen.try_recv().is_err());
+    rig.state.navigate_input(activation).unwrap();
+    assert!(matches!(
+        rig.state.pending,
+        Some((_, Pending::Navigation { .. }))
+    ));
+    assert!(rig.state.sources.take_commands().is_empty());
+    assert!(rig.poster.calls.borrow().is_empty());
+}
+
+#[test]
+fn navigation_r1_stale_changed_released_or_unconfigured_activation_is_rejected() {
+    for cause in [
+        "expired", "binding", "member", "release", "reset", "identity", "source",
+    ] {
+        let mut rig = NavigationRig::new();
+        let activation = if cause == "expired" {
+            let at = Instant::now() - Duration::from_secs(1);
+            rig.state.turns = TurnController::new(&rig.state.config.devices);
+            let mut warm = NavigationRig::batch(&[]);
+            warm.completed_at = at - Duration::from_millis(1);
+            rig.state.turns.service_transports(
+                &mut rig.state.switches,
+                &mut rig.state.displays,
+                vec![warm],
+                InputPollBudget {
+                    deadline: at + Duration::from_millis(4),
+                    max_raw_frames: 128,
+                },
+                || at - Duration::from_millis(1),
+                false,
+            );
+            rig.activation_at(at)
+        } else {
+            rig.activation_at(Instant::now())
+        };
+        match cause {
+            "binding" => {
+                rig.state.config.devices[0]
+                    .definition
+                    .keys
+                    .get_mut("left")
+                    .unwrap()
+                    .binding = Some("key2".into())
+            }
+            "member" => rig.state.config.devices[0]
+                .definition
+                .keys
+                .get_mut("left")
+                .unwrap()
+                .members
+                .clear(),
+            "release" => {
+                rig.state
+                    .switches
+                    .event(
+                        &"pad:6".to_string().try_into().unwrap(),
+                        false,
+                        Instant::now(),
+                    )
+                    .unwrap();
+            }
+            "reset" => {
+                rig.state.switches.reset_device("pad").unwrap();
+            }
+            "identity" => rig.state.store.0.borrow_mut().bindings[0].pane_id = "gone".into(),
+            "source" => rig.state.config.sources.clear(),
+            _ => {}
+        }
+        assert!(
+            rig.state.navigate_input(activation).is_err(),
+            "{cause}: stale physical origin cannot authorize submission"
+        );
+        assert!(rig.state.pending.is_none());
+        assert!(rig.seen.try_recv().is_err());
+        assert!(rig.state.sources.take_commands().is_empty());
+        assert!(rig.poster.calls.borrow().is_empty());
+    }
+}
+
+#[test]
+fn navigation_r1_busy_worker_and_active_navigation_keep_their_exclusive_lease() {
+    for navigation in [false, true] {
+        let mut rig = NavigationRig::new();
+        let pending = if navigation {
+            Pending::Navigation {
+                peer: None,
+                arm: None,
+            }
+        } else {
+            Pending::Metadata
+        };
+        rig.state
+            .submit(
+                SourceWork::Commands(rig.state.config.clone(), vec![]),
+                pending,
+                Instant::now(),
+            )
+            .unwrap();
+        rig.seen.recv_timeout(Duration::from_secs(2)).unwrap();
+        rig.step(&[("pad:6", true)]);
+        rig.step(&[("pad:6", false)]);
+        assert!(
+            rig.seen.try_recv().is_err(),
+            "busy work cannot be replaced by physical input"
+        );
+        assert!(rig.state.jobs.is_busy());
+        assert_eq!(rig.state.navigation_active(), navigation);
+        assert!(rig.poster.calls.borrow().is_empty());
+    }
+}
+
+#[test]
+fn navigation_r1_cleanup_debt_blocks_even_after_mic_physical_release() {
+    let mut rig = NavigationRig::new();
+    rig.poster.allow.set(true);
+    rig.state
+        .switches
+        .event(
+            &"pad:16".to_string().try_into().unwrap(),
+            true,
+            Instant::now(),
+        )
+        .unwrap();
+    rig.poster.fail_up.set(true);
+    assert!(
+        rig.state
+            .switches
+            .event(
+                &"pad:16".to_string().try_into().unwrap(),
+                false,
+                Instant::now()
+            )
+            .is_err()
+    );
+    assert!(rig.state.switches.posting_observation().cleanup_pending);
+    rig.step(&[("pad:6", true)]);
+    assert!(rig.state.pending.is_none());
+    assert!(rig.seen.try_recv().is_err());
+    rig.poster.fail_up.set(false);
+    rig.step(&[("pad:6", false)]);
+    assert!(!rig.state.switches.posting_observation().cleanup_pending);
+    assert!(!rig.state.switches.output_down());
+    assert!(rig.seen.try_recv().is_err());
+    rig.step(&[("pad:6", true)]);
+    assert!(matches!(
+        rig.state.pending,
+        Some((_, Pending::Navigation { .. }))
+    ));
 }
 
 #[test]
@@ -780,4 +1596,192 @@ fn actual_daemon_runtime_status_are_cache_only_and_advertise_implemented_capabil
     assert_eq!(started.load(Ordering::SeqCst), 0);
     drop(state);
     cleanup(root);
+}
+
+// AIDEV-NOTE: review correction 6, deterministic. ONE injected decision clock drives
+// turn admission/activation creation AND every navigation freshness check, including
+// the final check after the ledger read. The fake ledger advances that clock. Bounded
+// original-receipt authority: <=50ms (inclusive) submits exactly once, >50ms never.
+#[test]
+fn ordinary_input_navigation_submission_shared_clock_accepts_within_50ms_rejects_beyond() {
+    struct ClockLedger {
+        inner: NavigationLedger,
+        time: Rc<Cell<Instant>>,
+        advance: Rc<Cell<Duration>>,
+    }
+    impl BindingStore for ClockLedger {
+        fn load(&self) -> Result<Option<beckon::core::BindingState>> {
+            self.time
+                .set(self.time.get() + self.advance.replace(Duration::ZERO));
+            self.inner.load()
+        }
+        fn save(&self, _: &beckon::core::BindingState) -> Result<()> {
+            panic!("physical navigation must not save the ledger")
+        }
+    }
+    let rig = NavigationRig::new();
+    let mut submitted = vec![];
+    for ledger_ms in [0, 12, 50, 51, 60] {
+        let (sent, seen) = mpsc::channel();
+        let jobs = SourceJobs::spawn(move || {
+            move |work: SourceWork, _| {
+                sent.send(work).unwrap();
+                Ok(SourceResult::Executed)
+            }
+        })
+        .unwrap();
+        let start = Instant::now();
+        let time = Rc::new(Cell::new(start));
+        let advance = Rc::new(Cell::new(Duration::ZERO));
+        let config = rig.state.config.clone();
+        let engine = Switches::new(&config.devices, NavigationPoster::default()).unwrap();
+        let mut state = State::new(
+            config,
+            engine,
+            DisplaySet::default(),
+            jobs,
+            ClockLedger {
+                inner: rig.state.store.clone(),
+                time: time.clone(),
+                advance: advance.clone(),
+            },
+        )
+        .unwrap();
+        let clock = time.clone();
+        state.clock = Rc::new(move || clock.get());
+        state
+            .refresh_due
+            .insert("fixture".into(), start + Duration::from_secs(60));
+        let mut source = beckon::source_observation::SourceObservation::unknown("fixture");
+        source.availability = beckon::source_observation::SourceAvailability::Available;
+        source.observed_at = Some(start);
+        source.last_success = Some(start);
+        source.observed_sessions.insert("scope".into());
+        source.agents=(1..=2).map(|i|beckon::source_observation::AgentObservation{agent:serde_json::from_value(serde_json::json!({"source":"fixture","session":"scope","pane_id":format!("pane-{i}"),"agent_status":"idle","focused":false})).unwrap(),available:true,observed_at:start,title:None,title_at:None,scope_title:None,scope_title_at:None}).collect();
+        state.sources.apply(vec![source]);
+        let batch = |edges: &[(&str, bool)], at: Instant| {
+            let mut batch = NavigationRig::batch(edges);
+            batch.completed_at = at;
+            batch
+        };
+        state.step(&rig.listener, vec![batch(&[], start)]);
+        time.set(start + Duration::from_millis(5));
+        advance.set(Duration::from_millis(ledger_ms));
+        state.step(
+            &rig.listener,
+            vec![batch(&[("pad:6", true)], start + Duration::from_millis(5))],
+        );
+        assert_eq!(
+            time.get(),
+            start + Duration::from_millis(5 + ledger_ms),
+            "the ledger read advanced the shared decision clock exactly once"
+        );
+        let navigations = std::iter::from_fn(|| seen.recv_timeout(Duration::from_millis(300)).ok())
+            .filter(|work| {
+                matches!(work, SourceWork::Commands(_, commands)
+                    if matches!(commands.as_slice(), [SourceCommand::Navigate { .. }]))
+            })
+            .count();
+        submitted.push((ledger_ms, navigations));
+    }
+    assert_eq!(
+        submitted,
+        [(0, 1), (12, 1), (50, 1), (51, 0), (60, 0)],
+        "final post-ledger check: exactly one Navigate within 50ms of the accepted edge, none beyond"
+    );
+}
+
+// AIDEV-NOTE: final exact-trigger/cleanup/exclusivity guard runs at the ACTUAL
+// submission site after preparation; a change after pre-ledger checks rejects.
+#[test]
+fn ordinary_input_final_submission_rejects_changes_after_preparation() {
+    use beckon::display::{DisplaySink, PublishOutcome, TransportEpoch};
+    struct Epoch;
+    impl DisplaySink for Epoch {
+        fn id(&self) -> &str {
+            "pad"
+        }
+        fn publish(&mut self, _: &beckon::render::RenderPlan) -> Result<PublishOutcome> {
+            Ok(PublishOutcome::Unchanged)
+        }
+        fn transport_epoch(&self) -> Option<TransportEpoch> {
+            Some(TransportEpoch {
+                actor: 9,
+                connection: 2,
+                selector: 1,
+            })
+        }
+    }
+    let causes = [
+        "other-control",
+        "release",
+        "busy-worker",
+        "expired",
+        "epoch",
+        "config",
+        "debt",
+        "boundary",
+        "none",
+    ];
+    for cause in causes {
+        let mut rig = NavigationRig::new();
+        rig.poster.allow.set(true);
+        let at = Instant::now();
+        let time = Rc::new(Cell::new(at));
+        let clock = time.clone();
+        rig.state.clock = Rc::new(move || clock.get());
+        let activation = rig.activation_at(at);
+        let reference = rig.state.store.0.borrow().bindings[0].reference();
+        let mic = "pad:16".to_string().try_into().unwrap();
+        match cause {
+            "other-control" => rig
+                .state
+                .switches
+                .event(&"pad:7".to_string().try_into().unwrap(), true, at)
+                .unwrap(),
+            "release" => rig
+                .state
+                .switches
+                .event(&"pad:6".to_string().try_into().unwrap(), false, at)
+                .unwrap(),
+            "busy-worker" => rig
+                .state
+                .submit(
+                    SourceWork::Commands(rig.state.config.clone(), vec![]),
+                    Pending::Metadata,
+                    at,
+                )
+                .unwrap(),
+            "expired" => time.set(at + Duration::from_millis(51)),
+            "boundary" => time.set(at + Duration::from_millis(50)),
+            "epoch" => rig.state.displays = DisplaySet::new(vec![Box::new(Epoch)]),
+            "config" => {
+                rig.state.config.devices[0]
+                    .definition
+                    .keys
+                    .get_mut("left")
+                    .unwrap()
+                    .binding = Some("key2".into())
+            }
+            "debt" => {
+                rig.state.switches.event(&mic, true, at).unwrap();
+                rig.poster.fail_up.set(true);
+                assert!(rig.state.switches.event(&mic, false, at).is_err());
+                assert!(rig.state.switches.output_down(), "release debt retained");
+            }
+            _ => {}
+        }
+        let result = rig
+            .state
+            .submit_navigation("key1".into(), reference, None, Some(activation));
+        let accept = matches!(cause, "none" | "boundary");
+        assert_eq!(result.is_ok(), accept, "{cause}: {result:?}");
+        let navigated = std::iter::from_fn(|| rig.seen.recv_timeout(Duration::from_millis(200)).ok())
+            .inspect(|_| {
+                let _ = rig.release.send(());
+            })
+            .filter(|work| matches!(work, SourceWork::Commands(_, c) if matches!(c.as_slice(), [SourceCommand::Navigate { .. }])))
+            .count();
+        assert_eq!(navigated, usize::from(accept), "{cause}");
+    }
 }

@@ -5,6 +5,198 @@ use crate::display::{
 };
 use std::cell::{Cell, RefCell};
 
+#[test]
+fn diagnostics_actual_actor_frontend_receipt_and_read_fault_are_distinct() {
+    use crate::input_diagnostics::{Capture, Code};
+    let capture = Capture::start();
+    let mut h = Harness::new();
+    h.connect();
+    h.poll();
+    feed(
+        &h,
+        json!({"m":"v.oai.hid","p":{"k":"AG16","act":1},"private":"must-not-log-this"}),
+    );
+    h.step();
+    let batch = h.poll();
+    assert!(
+        batch
+            .events
+            .iter()
+            .any(|e| matches!(e, DeviceEvent::Key { pressed: true, .. }))
+    );
+    h.io.reads
+        .borrow_mut()
+        .push_back(Err(anyhow::anyhow!("secret-path-and-error")));
+    h.step();
+    let records = capture.records();
+    for code in [
+        Code::ActorKey,
+        Code::ActorEnqueued,
+        Code::Decoded,
+        Code::ReadError,
+    ] {
+        assert!(
+            records.iter().any(|r| r.code == code),
+            "missing actual stage {code:?}: {records:?}"
+        );
+    }
+    let receipt = records
+        .iter()
+        .find(|r| r.code == Code::ActorEnqueued)
+        .unwrap();
+    let decode = records.iter().find(|r| r.code == Code::Decoded).unwrap();
+    assert_eq!(receipt.context.epoch, decode.context.epoch);
+    assert_eq!(receipt.context.frontier, decode.context.frontier);
+    assert!(!format!("{records:?}").contains("secret"));
+}
+
+#[test]
+fn diagnostics_actual_actor_fault_sites_have_distinct_private_tags() {
+    use crate::input_diagnostics::{Capture, Code};
+    for cause in [
+        Code::CounterExhausted,
+        Code::EventOverflow,
+        Code::StatusTimeout,
+        Code::BadStatusReply,
+        Code::InvalidReadLength,
+        Code::AccumulatorBound,
+        Code::ParserError,
+        Code::BackwardsGap,
+        Code::EmptyReadGap,
+    ] {
+        let capture = Capture::start();
+        let mut h = Harness::new();
+        if matches!(cause, Code::StatusTimeout | Code::BadStatusReply) {
+            h.io.auto_status.set(false);
+            h.display.start_transport().unwrap();
+            h.step();
+            if cause == Code::StatusTimeout {
+                h.io.time.set(h.now() + ms(701));
+                h.step();
+            } else {
+                let id = h.actor.required.as_ref().unwrap().id;
+                feed(&h, json!({"id":id,"error":"private-error"}));
+                h.step();
+            }
+        } else {
+            h.connect();
+            h.poll();
+            h.step();
+            capture.records();
+            match cause {
+                Code::CounterExhausted => {
+                    h.actor.endpoint.shared.lock().unwrap().frontier = u64::MAX;
+                    h.actor.enqueue(None);
+                }
+                Code::InvalidReadLength => {
+                    h.io.invalid_read_length.set(true);
+                    h.step();
+                }
+                Code::EventOverflow => {
+                    for _ in 0..=EVENT_CAP {
+                        h.actor.enqueue(None);
+                    }
+                }
+                Code::AccumulatorBound => {
+                    let pad = h.actor.pad.as_mut().unwrap();
+                    pad.acc = "{".repeat(ACC_CAP + 1);
+                    h.step();
+                }
+                Code::ParserError => {
+                    h.io.reads
+                        .borrow_mut()
+                        .push_back(Ok(raw("{invalid-private-json}")));
+                    h.step();
+                }
+                Code::BackwardsGap => {
+                    h.io.time.set(h.now() - ms(1));
+                    h.step();
+                }
+                Code::EmptyReadGap => {
+                    h.io.time.set(h.now() + ms(51));
+                    h.step();
+                }
+                _ => unreachable!(),
+            }
+        }
+        let records = capture.records();
+        assert!(
+            records.iter().any(|r| r.code == cause),
+            "missing actual fault {cause:?}: {records:?}"
+        );
+        assert!(!format!("{records:?}").contains("private"));
+    }
+}
+
+#[test]
+fn diagnostics_actual_frontend_filter_sites_explain_missing_actions() {
+    use crate::input_diagnostics::{Capture, Code};
+    for (expected, slot, act) in [
+        (Code::DecodeInvalid, 16, 2),
+        (Code::DecodeLayer, 16, 1),
+        (Code::DecodeMember, 18, 1),
+        (Code::DecodeSource, 6, 1),
+    ] {
+        let capture = Capture::start();
+        let mut h = Harness::new();
+        h.connect();
+        h.poll();
+        capture.records();
+        if expected == Code::DecodeLayer {
+            h.display.active = None;
+        }
+        feed(
+            &h,
+            json!({"m":"v.oai.hid","p":{"k":format!("AG{slot}"),"act":act}}),
+        );
+        h.step();
+        assert!(
+            !h.poll()
+                .events
+                .iter()
+                .any(|e| matches!(e, DeviceEvent::Key { .. }))
+        );
+        assert!(
+            capture.records().iter().any(|r| r.code == expected),
+            "missing actual filter {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn diagnostics_overflow_tag_requires_an_actually_decoded_down_not_an_unrelated_filter() {
+    use crate::input_diagnostics::{Capture, Code};
+    for (slot, suppressed) in [(16, true), (6, false)] {
+        let capture = Capture::start();
+        let mut h = Harness::new();
+        h.connect();
+        h.poll();
+        capture.records();
+        feed(
+            &h,
+            json!({"m":"v.oai.hid","p":{"k":format!("AG{slot}"),"act":1}}),
+        );
+        h.step();
+        for _ in 0..EVENT_CAP {
+            h.actor.enqueue(None);
+        }
+        let batch = h.poll();
+        assert!(
+            !batch
+                .events
+                .iter()
+                .any(|e| matches!(e, DeviceEvent::Key { pressed: true, .. }))
+        );
+        assert_eq!(
+            capture
+                .records()
+                .iter()
+                .any(|r| r.code == Code::DecodeOverflow),
+            suppressed
+        );
+    }
+}
+
 struct ProbeState {
     stop: Arc<AtomicBool>,
     mode: &'static str,
@@ -346,6 +538,7 @@ pub(super) struct Fake {
     pub(super) auto_status: Cell<bool>,
     pub(super) status_selector: Cell<(u16, u16)>,
     pub(super) read_step: Cell<Duration>,
+    invalid_read_length: Cell<bool>,
     pub(super) failed_writes: Cell<usize>,
     pub(super) write_reports: Cell<usize>,
     pub(super) stop_on_read: RefCell<Option<Endpoint>>,
@@ -361,6 +554,13 @@ impl Drop for Device {
     }
 }
 impl ReportIo for Device {
+    fn actor_read(&self, buf: &mut [u8]) -> Poll<Result<usize>> {
+        if self.0.invalid_read_length.get() {
+            Poll::Ready(Ok(REPORT_SIZE + 1))
+        } else {
+            Poll::Ready(self.read_timeout(buf, 0))
+        }
+    }
     fn write(&self, report: &[u8]) -> Result<usize> {
         self.0.write_reports.set(self.0.write_reports.get() + 1);
         let mut output = self.0.output.borrow_mut();
@@ -487,6 +687,7 @@ impl Harness {
             auto_status: Cell::new(true),
             status_selector: Cell::new((1, 3)),
             read_step: Cell::new(Duration::ZERO),
+            invalid_read_length: Cell::new(false),
             failed_writes: Cell::new(0),
             write_reports: Cell::new(0),
             stop_on_read: RefCell::new(None),

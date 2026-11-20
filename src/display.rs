@@ -9,9 +9,9 @@ mod transport_tests;
 pub use runtime::{
     CaptureClaim, CaptureConsume, CaptureEvidence, CaptureId, CaptureReject, CaptureRequest,
     CaptureRequestOutcome, CaptureToken, Connectivity, DeviceInputBatch, DeviceObservation,
-    DiagnosticCode, InputBatch, InputContinuity, InputPollBudget, InputPollMode, LayerDescriptor,
-    MemberDescriptor, ObservedLayer, ReconnectOutcome, Recovery, TransportEpoch, TransportStart,
-    TypedFailure,
+    DiagnosticCode, DownReceipts, InputBatch, InputContinuity, InputPollBudget, InputPollMode,
+    LayerDescriptor, MemberDescriptor, ObservedLayer, ReconnectOutcome, Recovery, TransportEpoch,
+    TransportStart, TypedFailure,
 };
 
 use anyhow::Result;

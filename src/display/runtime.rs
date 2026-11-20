@@ -128,6 +128,29 @@ pub struct InputBatch {
     pub transport_epoch: Option<TransportEpoch>,
     /// All events through this frontier delivered in order, not receipt-time proof.
     pub event_frontier: Option<u64>,
+    /// Owner liveness snapshot: the owner's CURRENT epoch and last exhausted
+    /// empty read, copied together under the same lock as the records. This epoch
+    /// is separate from `transport_epoch` (the applied event-prefix epoch) and
+    /// never relabels delivered edges. None = unavailable, never freshly stamped.
+    pub liveness: Option<(TransportEpoch, Instant)>,
+    /// Original host receipt of every actionable decoded down in this batch.
+    pub downs: DownReceipts,
+}
+
+/// Conservative per-batch receipt summary over ALL actionable decoded downs.
+/// `count` lets the controller detect a down whose receipt was not recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DownReceipts {
+    pub count: usize,
+    pub oldest: Option<Instant>,
+    pub newest: Option<Instant>,
+}
+impl DownReceipts {
+    pub fn record(&mut self, at: Instant) {
+        self.count += 1;
+        self.oldest = Some(self.oldest.map_or(at, |old| old.min(at)));
+        self.newest = Some(self.newest.map_or(at, |new| new.max(at)));
+    }
 }
 
 impl InputBatch {

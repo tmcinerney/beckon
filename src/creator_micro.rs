@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::input_diagnostics::{self as diag, Code};
 use anyhow::{Context, Result, bail};
 use hidapi::{HidApi, HidDevice};
 use serde_json::{Value, json};
@@ -1014,66 +1015,99 @@ impl CreatorMicroDisplay {
     }
 
     fn decode_at(&mut self, value: &Value, observed_at: Instant) -> Option<DeviceEvent> {
-        match value.get("m").and_then(Value::as_str)? {
-            "kb.pl" => {
-                let p = value.get("p")?;
-                let profile = u16::try_from(p.get("p")?.as_u64()?).ok()?;
-                let position = u16::try_from(p.get("l")?.as_u64()?).ok()?;
-                if position == 0 {
-                    return None;
-                }
-                if self.selector == Some((profile, position)) {
+        let mut reason = Code::DecodeInvalid;
+        let event = (|| {
+            match value.get("m").and_then(Value::as_str)? {
+                "kb.pl" => {
+                    let p = value.get("p")?;
+                    let profile = u16::try_from(p.get("p")?.as_u64()?).ok()?;
+                    let position = u16::try_from(p.get("l")?.as_u64()?).ok()?;
+                    if position == 0 {
+                        return None;
+                    }
+                    if self.selector == Some((profile, position)) {
+                        self.layer_at(profile, position, observed_at);
+                        return None;
+                    }
                     self.layer_at(profile, position, observed_at);
-                    return None;
+                    self.reset_pending = false;
+                    Some(DeviceEvent::Reset {
+                        device: self.device.id.clone(),
+                    })
                 }
-                self.layer_at(profile, position, observed_at);
-                self.reset_pending = false;
-                Some(DeviceEvent::Reset {
-                    device: self.device.id.clone(),
-                })
-            }
-            "v.oai.hid" => {
-                let p = value.get("p")?;
-                let key = p.get("k")?.as_str()?;
-                let id = key.strip_prefix("AG")?.parse::<u8>().ok()?;
-                let pressed = match p.get("act")?.as_u64()? {
-                    1 => true,
-                    0 => false,
-                    _ => return None,
-                };
-                let active = self.active.as_ref()?;
-                let address = Address {
-                    device: self.device.id.clone(),
-                    address: format!("{active}/{id}"),
-                };
-                // Match canonical addresses (6 and 06 mean the same firmware id).
-                let (key, member) = self
-                    .device
-                    .definition
-                    .keys
-                    .values()
-                    .flat_map(|key| key.members.iter().map(move |member| (key, member)))
-                    .find(|(_, member)| {
-                        parse_address(&self.options, &member.address).ok()
-                            == Some((active.as_str(), id))
-                    })?;
-                if let (Some(binding), Some(source)) =
-                    (&key.binding, &self.options.layers[active].source)
-                    && self.binding_sources.get(binding) != Some(source)
-                {
-                    return None;
+                "v.oai.hid" => {
+                    let p = value.get("p")?;
+                    let key = p.get("k")?.as_str()?;
+                    let id = key.strip_prefix("AG")?.parse::<u8>().ok()?;
+                    let pressed = match p.get("act")?.as_u64()? {
+                        1 => true,
+                        0 => false,
+                        _ => return None,
+                    };
+                    reason = Code::DecodeLayer;
+                    let active = self.active.as_ref()?;
+                    let address = Address {
+                        device: self.device.id.clone(),
+                        address: format!("{active}/{id}"),
+                    };
+                    // Match canonical addresses (6 and 06 mean the same firmware id).
+                    reason = Code::DecodeMember;
+                    let (key, member) = self
+                        .device
+                        .definition
+                        .keys
+                        .values()
+                        .flat_map(|key| key.members.iter().map(move |member| (key, member)))
+                        .find(|(_, member)| {
+                            parse_address(&self.options, &member.address).ok()
+                                == Some((active.as_str(), id))
+                        })?;
+                    if let (Some(binding), Some(source)) =
+                        (&key.binding, &self.options.layers[active].source)
+                        && self.binding_sources.get(binding) != Some(source)
+                    {
+                        reason = Code::DecodeSource;
+                        return None;
+                    }
+                    Some(DeviceEvent::Key {
+                        address: if member.address == address.address {
+                            address
+                        } else {
+                            member.clone()
+                        },
+                        pressed,
+                    })
                 }
-                Some(DeviceEvent::Key {
-                    address: if member.address == address.address {
-                        address
-                    } else {
-                        member.clone()
-                    },
-                    pressed,
-                })
+                _ => None,
             }
-            _ => None,
+        })();
+        if diag::enabled() && value.get("m").and_then(Value::as_str) == Some("v.oai.hid") {
+            let control = event
+                .as_ref()
+                .and_then(|event| match event {
+                    DeviceEvent::Key { address, .. } => self
+                        .device
+                        .definition
+                        .keys
+                        .values()
+                        .position(|key| key.members.contains(address)),
+                    _ => None,
+                })
+                .map_or(0, |i| i as u64 + 1);
+            diag::current(
+                if event.is_some() {
+                    Code::Decoded
+                } else {
+                    reason
+                },
+                u16::from(matches!(
+                    event,
+                    Some(DeviceEvent::Key { pressed: true, .. })
+                )),
+                control,
+            );
         }
+        event
     }
 
     fn lighting(
@@ -1304,10 +1338,12 @@ impl DisplaySink for CreatorMicroDisplay {
                 fault,
                 partial,
                 continuity,
+                liveness,
             } = endpoint.poll(budget.max_raw_frames.min(128));
             let mut batch = InputBatch {
                 partial_frame: partial,
                 continuity,
+                liveness,
                 ..Default::default()
             };
             if fault {
@@ -1333,10 +1369,21 @@ impl DisplaySink for CreatorMicroDisplay {
                 self.transport_applied_epoch = Some(record.epoch);
                 match record.frame {
                     Some(frame) => {
-                        if let Some(event) = self.decode_at(&frame.value, frame.observed_at)
-                            && (!fault || !matches!(event, DeviceEvent::Key { pressed: true, .. }))
-                        {
-                            batch.events.push(event);
+                        let _diagnostic_scope = diag::scope(diag::Context {
+                            epoch: Some(record.epoch),
+                            frontier: Some(record.seq),
+                            ..Default::default()
+                        });
+                        if let Some(event) = self.decode_at(&frame.value, frame.observed_at) {
+                            if !fault || !matches!(event, DeviceEvent::Key { pressed: true, .. }) {
+                                // AIDEV-NOTE: original Actor receipt, never delivery time.
+                                if matches!(event, DeviceEvent::Key { pressed: true, .. }) {
+                                    batch.downs.record(frame.observed_at);
+                                }
+                                batch.events.push(event);
+                            } else {
+                                diag::current(Code::DecodeOverflow, 0, 0);
+                            }
                         }
                     }
                     None => {

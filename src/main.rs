@@ -891,6 +891,7 @@ fn socket_path() -> PathBuf {
 }
 
 fn daemon() -> Result<()> {
+    beckon::input_diagnostics::startup();
     let config = config::load()?;
     let path = socket_path();
     if let Some(directory) = path.parent()
