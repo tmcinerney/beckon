@@ -85,6 +85,25 @@ pub enum PublishOutcome {
     Unavailable,
 }
 
+/// Failure to read a diagnostic snapshot never grants control authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticReadinessError {
+    LockBusy,
+    Unavailable,
+}
+
+/// (sample_at, epoch, revision, blocker bits, last exhausted read). Diagnostic only.
+pub type DiagnosticReadiness = Result<
+    Option<(
+        std::time::Instant,
+        TransportEpoch,
+        u64,
+        u16,
+        Option<std::time::Instant>,
+    )>,
+    DiagnosticReadinessError,
+>;
+
 /// One independently managed consumer of Beckon's hardware-neutral state.
 pub trait DisplaySink {
     /// Explicit nonwaiting lifecycle entry; defaults never invoke legacy I/O.
@@ -119,6 +138,12 @@ pub trait DisplaySink {
     /// Bounded TapHoldChords lighting reservation `[start, end)`: during it a sink may defer ONLY non-urgent
     /// periodic/plan output (never feedback changes, clears or faults). `None` lifts it. Default: no-op.
     fn reserve_lighting(&mut self, _window: Option<(std::time::Instant, std::time::Instant)>) {}
+    /// DIAGNOSTIC ONLY (CaptureMiss): last owner readiness snapshot (at, epoch, revision, blocker bits,
+    /// last exhausted read). Errors distinguish lock contention from unavailable state.
+    /// `Ok(None)` = none/unsupported. Never used for control.
+    fn diagnostic_readiness(&self, _not_after: std::time::Instant) -> DiagnosticReadiness {
+        Ok(None)
+    }
     fn stop_transport(&mut self) {}
     /// Cached evidence only: no I/O, probing or timestamp refresh on a read.
     fn diagnostics(&self) -> DeviceObservation {
@@ -311,6 +336,19 @@ impl DisplaySet {
         {
             managed.sink.reserve_lighting(window);
         }
+    }
+
+    pub fn diagnostic_readiness(
+        &self,
+        device: &str,
+        not_after: std::time::Instant,
+    ) -> DiagnosticReadiness {
+        self.sinks
+            .iter()
+            .find(|managed| managed.sink.id() == device)
+            .map_or(Ok(None), |managed| {
+                managed.sink.diagnostic_readiness(not_after)
+            })
     }
 
     pub fn capture_evidence(&self, device: &str, id: CaptureId) -> Option<CaptureEvidence> {

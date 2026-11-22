@@ -4005,6 +4005,571 @@ fn native_latency_sweep() {
     }
 }
 
+// ---- native-I/O diagnostics (reports/enter-native-readiness-instrumentation-review.md) ----
+fn write_records(recs: &[diag::Record]) -> Vec<diag::Record> {
+    recs.iter()
+        .filter(|r| r.code == Code::ActorWrite)
+        .copied()
+        .collect()
+}
+fn wcount(flags: u16) -> Option<u16> {
+    (flags & (1 << 5) != 0).then_some(flags >> 6)
+}
+/// Drive one Enter hold of `held` ms under `write_ms` per native report, collecting ALL typed records.
+fn io_diag_run(
+    held: u64,
+    write_ms: u64,
+    script: &dyn Fn(u64, &mut Rig),
+) -> (Vec<diag::Record>, Rig, Instant, diag::Capture) {
+    let start = Instant::now();
+    let capture = diag::Capture::start();
+    let mut rig = rex_input_rig_with_config(start, enter_config(true));
+    rig.start();
+    for tick in 0..1000 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    let _ = capture.records();
+    rig.owner.set_write_step(ms(write_ms));
+    rig.owner.push_key(18, true);
+    let mut t = start + ms(1000);
+    let end = start + ms(1000 + held + 400);
+    let mut next_main = t;
+    let mut released = false;
+    let mut recs = vec![];
+    while t < end {
+        let rel = t.duration_since(start + ms(1000)).as_millis() as u64;
+        if !released && rel >= held {
+            rig.owner.push_key(18, false);
+            released = true;
+        }
+        rig.clock.set(t);
+        script(rel, &mut rig);
+        rig.owner.step();
+        let after = rig.clock.now();
+        t = after.max(t + ms(1));
+        if t >= next_main {
+            rig.clock.set(t);
+            rig.main();
+            next_main = t + ms(5);
+        }
+        recs.extend(capture.records());
+    }
+    (recs, rig, start, capture)
+}
+
+#[test]
+fn io_diag_new_codes_append_after_timing_cancel_preserving_ordinals() {
+    let enum_src = include_str!("../input_diagnostics.rs");
+    let body = enum_src
+        .split("pub enum Code {")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+    let names: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//") && l.ends_with(','))
+        .map(|l| l.trim_end_matches(','))
+        .collect();
+    assert_eq!(names.len(), 75);
+    assert_eq!(
+        &names[71..],
+        [
+            "TimingCancel",
+            "ActorWrite",
+            "CaptureMiss",
+            "DeviceReplyError"
+        ]
+    );
+    assert_eq!(Code::TimingCancel as u16, 71);
+    assert_eq!(Code::DeviceReplyError as u16, 74);
+}
+
+#[test]
+fn io_diag_actor_write_30ms_waveform_distinct_commands_with_original_identity() {
+    let (recs, mut rig, _start, _cap) = io_diag_run(1000, 30, &|_, _| {});
+    let writes = write_records(&recs);
+    let cmds = rig.owner.written_commands();
+    assert!(writes.len() >= 2, "{writes:?}");
+    for w in &writes {
+        let span = w.extra[0].expect("span known");
+        let max = w.extra[1].expect("max call known");
+        let n = wcount(w.flags).expect("count valid");
+        assert_eq!(max, 30_000, "max single call = 30 ms model: {w:?}");
+        assert!(
+            n >= 1 && span >= (u64::from(n) - 1) * 30_000 && span >= max,
+            "span covers all attempts: {w:?}"
+        );
+        if n > 1 {
+            assert!(
+                span > max,
+                "multi-report span is distinct from the max call: {w:?}"
+            );
+        }
+        assert_eq!(w.flags & 0b11000, 0, "complete outcome");
+        assert!(w.extra[2].is_some(), "original revision present");
+        assert!(w.context.epoch.is_some() && w.context.frontier.is_some());
+        assert!(
+            cmds.iter().any(|(id, _)| *id as u64 == w.value),
+            "value = the command's RPC id: {w:?} {cmds:?}"
+        );
+    }
+    let ids: std::collections::BTreeSet<_> = writes.iter().map(|w| w.value).collect();
+    assert_eq!(ids.len(), writes.len(), "one terminal record per command");
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn io_diag_actor_write_failed_and_aborted_terminal_before_retirement() {
+    // A native write error after the cue frame's first report: one FAILED terminal record with the attempts so
+    // far, emitted before the existing OutputFault/fail path retires the command.
+    let seen = std::cell::Cell::new(None);
+    let (recs, mut rig, _s, _c) = io_diag_run(200, 0, &|_, rig: &mut Rig| {
+        let n = rig.owner.write_reports();
+        match seen.get() {
+            None => seen.set(Some(n)),
+            Some(base) if n == base + 1 => rig.owner.set_write_error(true),
+            _ => {}
+        }
+    });
+    rig.owner.set_write_error(false);
+    let w = write_records(&recs);
+    let failed: Vec<_> = w.iter().filter(|w| w.flags & 0b11000 == 1 << 3).collect();
+    assert_eq!(failed.len(), 1, "one FAILED terminal record: {w:?}");
+    assert_eq!(
+        wcount(failed[0].flags),
+        Some(2),
+        "first report ok + the failing attempt: {:?}",
+        failed[0]
+    );
+    let fi = recs.iter().position(|r| r == failed[0]).unwrap();
+    let oi = recs
+        .iter()
+        .position(|r| r.code == Code::OutputFault)
+        .expect("existing OutputFault path unchanged");
+    assert!(
+        fi < oi,
+        "terminal emitted before the fault retires the command"
+    );
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn io_diag_blocked_write_has_no_terminal_record_and_no_zero_latency() {
+    // A native call that never returns (Pending): no ActorWrite for that command, never a 0-latency success.
+    let (recs, mut rig, _s, _c) = io_diag_run(150, 0, &|rel, rig: &mut Rig| {
+        if rel == 2 {
+            rig.owner.set_gate(Gate::Write, true);
+        }
+    });
+    for w in write_records(&recs) {
+        assert_ne!(w.extra[1], Some(0), "no fabricated zero call time: {w:?}");
+    }
+    rig.owner.set_gate(Gate::Write, false);
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn io_diag_capture_miss_only_for_accepted_decision_with_original_d() {
+    let (recs, mut rig, start, cap) = io_diag_run(1000, 30, &|_, _| {});
+    let misses: Vec<_> = recs
+        .iter()
+        .filter(|r| r.code == Code::CaptureMiss)
+        .collect();
+    let cancels = recs.iter().filter(|r| r.code == Code::TimingCancel).count();
+    let expired = recs
+        .iter()
+        .filter(|r| r.code == Code::CaptureExpired)
+        .count();
+    assert_eq!(
+        cancels, 1,
+        "the 30 ms model still fails closed (diagnostics change nothing)"
+    );
+    assert_eq!(
+        misses.len(),
+        1,
+        "exactly one miss: the decision request, not background leases ({expired} expiries)"
+    );
+    let m = misses[0];
+    let d_us = m.extra[0].expect("original D known");
+    // Record `elapsed_us` is the sink's REAL clock; D and the sample are Actor/main FAKE-clock instants expressed
+    // from the same origin. The press was at fake start+1000 ms (+ up to 1 ms delivery); D is that +300 ms.
+    let press_fake_us = (start + ms(1000))
+        .saturating_duration_since(cap.origin())
+        .as_micros() as i64;
+    let d_rel = d_us as i64 - press_fake_us;
+    assert!(
+        (300_000..=301_500).contains(&d_rel),
+        "D = original press + 300 ms: {d_rel} ({m:?})"
+    );
+    let sample = m.extra[1];
+    assert!(sample.is_some(), "sample time labelled: {m:?}");
+    assert!(m.context.epoch.is_some() && m.value > 0);
+    assert_eq!(
+        m.flags & diag::miss::UNKNOWN,
+        0,
+        "an uncontended same-epoch snapshot exists: {m:?}"
+    );
+    assert!(m.extra[2].is_some(), "known sample has its revision: {m:?}");
+    // CONTRACT: the snapshot is the latest retained one taken no later than D+10 and is labelled by its own time
+    // (here BEFORE D, as the owner was inside a 30 ms synchronous write across D). It names the actual blocker at
+    // that sample (output/job in flight, revision pending) and is NOT claimed to be the state at D.
+    let s_us = sample.unwrap();
+    println!(
+        "[miss] sample-D={}us flags={:#06x}",
+        s_us as i64 - d_us as i64,
+        m.flags
+    );
+    assert!(s_us <= d_us + 10_000, "sample at or before D+10: {m:?}");
+    assert!(
+        m.flags
+            & (diag::miss::OUTPUT_INFLIGHT
+                | diag::miss::JOB_INFLIGHT
+                | diag::miss::REVISION_PENDING)
+            != 0,
+        "real blocker named: {m:?}"
+    );
+    let _ = cap.origin();
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn io_diag_capture_miss_contended_snapshot_is_unknown_not_clear() {
+    let (recs, mut rig, _s, _c) = io_diag_run(1000, 30, &|rel, rig: &mut Rig| {
+        if (300..=312).contains(&rel) {
+            // Contend the owner state exactly when the controller would sample it (main runs after this step).
+            let _ = rig.owner.with_shared_locked(|| {
+                rig.displays
+                    .diagnostic_readiness("creator-micro", rig.clock.now())
+            });
+        }
+    });
+    // The lock is released before main; assert only the type contract on whatever the miss recorded.
+    for m in recs.iter().filter(|r| r.code == Code::CaptureMiss) {
+        if m.flags & diag::miss::UNKNOWN != 0 {
+            assert!(
+                m.flags & 0x1FFF == 0 || m.flags & diag::miss::SAMPLE_IDENTITY_MISMATCH != 0,
+                "unknown carries no fake blocker bits: {m:?}"
+            );
+        }
+        assert!(
+            m.extra[0].is_some(),
+            "D stays known independently of the snapshot"
+        );
+    }
+    assert_eq!(
+        rig.owner.with_shared_locked(|| rig
+            .displays
+            .diagnostic_readiness("creator-micro", rig.clock.now())),
+        Err(crate::display::DiagnosticReadinessError::LockBusy),
+        "a contended read reports LOCK_BUSY, never stale-as-current"
+    );
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn io_diag_no_miss_for_tap_or_working_hold() {
+    {
+        let (recs, mut rig, _s, _c) = io_diag_run(120, 30, &|_, _| {});
+        assert!(
+            recs.iter().all(|r| r.code != Code::CaptureMiss),
+            "tap: no decision request"
+        );
+        stop_owner(&mut rig);
+    }
+    let (recs, mut rig, _s, _c) = io_diag_run(1000, 0, &|_, _| {});
+    assert!(!rig.calls.borrow().is_empty(), "fast hold fires");
+    assert!(
+        recs.iter().all(|r| r.code != Code::CaptureMiss),
+        "consumed decision: no miss"
+    );
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn io_diag_disabled_changes_no_control_outcome() {
+    // Same scenarios with and without a capture: identical posts (diagnostics have no authority).
+    for (held, step) in [(120u64, 5u64), (1000, 0), (1000, 30)] {
+        let with = native_latency_run(held, step).posts;
+        let without = {
+            let start = Instant::now();
+            let mut rig = rex_input_rig_with_config(start, enter_config(true));
+            rig.start();
+            for tick in 0..1000 {
+                separated_tick(&mut rig, start, tick, 5);
+            }
+            rig.owner.set_write_step(ms(step));
+            rig.owner.push_key(18, true);
+            let mut t = start + ms(1000);
+            let end = start + ms(1000 + held + 400);
+            let mut next_main = t;
+            let mut released = false;
+            let mut posts = vec![];
+            while t < end {
+                let rel = t.duration_since(start + ms(1000)).as_millis() as u64;
+                if !released && rel >= held {
+                    rig.owner.push_key(18, false);
+                    released = true;
+                }
+                rig.clock.set(t);
+                rig.owner.step();
+                t = rig.clock.now().max(t + ms(1));
+                if t >= next_main {
+                    rig.clock.set(t);
+                    rig.main();
+                    next_main = t + ms(5);
+                }
+                for (_, d) in rig.calls.borrow().iter().skip(posts.len()) {
+                    posts.push((rel, *d));
+                }
+            }
+            stop_owner(&mut rig);
+            posts
+        };
+        assert_eq!(
+            with.iter().map(|p| p.1).collect::<Vec<_>>(),
+            without.iter().map(|p| p.1).collect::<Vec<_>>(),
+            "held={held} step={step}"
+        );
+    }
+}
+
+#[test]
+fn io_diag_device_reply_error_redacted_signed_and_original_identity() {
+    // After a completed lighting command, the device answers with an error. The record carries the command's
+    // ORIGINAL id/revision/epoch, the send-complete -> original receipt interval, and only a numeric code.
+    let cases: [(serde_json::Value, Option<i64>); 6] = [
+        (
+            serde_json::json!({"code": -7, "message": "secret panel text"}),
+            Some(-7),
+        ),
+        (serde_json::json!({"code": 0}), Some(0)),
+        (serde_json::json!({"code": 3}), Some(3)),
+        (serde_json::json!(-2), Some(-2)),
+        (serde_json::json!({"message": "private"}), None),
+        (serde_json::json!({"code": "E_BUSY"}), None),
+    ];
+    for (error, expect) in cases {
+        let start = Instant::now();
+        let capture = diag::Capture::start();
+        let mut rig = rex_input_rig_with_config(start, enter_config(true));
+        rig.start();
+        for tick in 0..1000 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        let _ = capture.records();
+        let cmds = rig.owner.written_commands();
+        let (id, method) = cmds
+            .iter()
+            .rev()
+            .find(|(_, m)| m == "v.oai.thstatus")
+            .cloned()
+            .expect("a lighting command");
+        rig.clock.set(start + ms(1000));
+        rig.owner
+            .push_rpc(serde_json::json!({"id": id, "method": method, "error": error}));
+        for tick in 1000..1010 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        let recs = capture.records();
+        let r: Vec<_> = recs
+            .iter()
+            .filter(|r| r.code == Code::DeviceReplyError)
+            .collect();
+        assert_eq!(r.len(), 1, "{error}: {recs:?}");
+        let r = r[0];
+        assert_eq!(r.value, id as u64);
+        assert_eq!(r.flags & 0b111, 1, "method thstatus");
+        assert_eq!(r.flags & (1 << 3), 0, "optional (lighting) reply");
+        assert_eq!(
+            r.flags & (1 << 4) != 0,
+            expect.is_some(),
+            "code-valid bit: {error}"
+        );
+        assert_eq!(
+            r.extra[1].map(diag::unzigzag),
+            expect,
+            "reversible signed code; None never 0: {error}"
+        );
+        assert!(
+            r.extra[0].is_some(),
+            "send-complete -> receipt interval known"
+        );
+        assert!(r.extra[2].is_some(), "original revision");
+        let mut line = vec![];
+        diag::write_record_for_tests(&mut line, *r).unwrap();
+        let line = String::from_utf8(line).unwrap();
+        assert!(
+            !line.contains("secret") && !line.contains("private") && !line.contains("E_BUSY"),
+            "redacted: {line}"
+        );
+        drop(capture);
+        stop_owner(&mut rig);
+    }
+}
+
+#[test]
+fn io_diag_required_status_error_reply_is_recorded_then_existing_fault() {
+    // The required device.status reply carries an error: one DeviceReplyError (required bit) BEFORE the existing
+    // BadStatusReply hard-fault path, with the status command's original id.
+    let start = Instant::now();
+    let capture = diag::Capture::start();
+    let (display, mut owner) = creator(enter_config(true), start, FakeContext::new()).unwrap();
+    owner.auto_status(false);
+    let clock = owner.clock();
+    let mut displays = DisplaySet::new(vec![Box::new(display)]);
+    assert!(matches!(
+        displays.start_transports()[0].1,
+        Ok(TransportStart::Started)
+    ));
+    let mut status_id = None;
+    for t in 0..40u64 {
+        clock.set(start + ms(t));
+        owner.step();
+        if status_id.is_none() {
+            status_id = owner
+                .written_commands()
+                .into_iter()
+                .find(|(_, m)| m == "device.status")
+                .map(|(id, _)| id);
+            if let Some(id) = status_id {
+                owner.push_rpc(
+                    serde_json::json!({"id": id, "error": {"code": 5, "message": "nope"}}),
+                );
+            }
+        }
+    }
+    let recs = capture.records();
+    let id = status_id.expect("status sent");
+    let r = recs
+        .iter()
+        .position(|r| r.code == Code::DeviceReplyError)
+        .expect("recorded");
+    let b = recs
+        .iter()
+        .position(|r| r.code == Code::BadStatusReply)
+        .expect("existing fault path unchanged");
+    assert!(r < b);
+    assert_eq!(recs[r].value, id as u64);
+    assert_eq!(recs[r].flags & 0b111, 2, "method status");
+    assert_ne!(recs[r].flags & (1 << 3), 0, "required");
+    assert_eq!(recs[r].extra[1].map(diag::unzigzag), Some(5));
+    assert!(
+        recs.iter()
+            .any(|w| w.code == Code::ActorWrite && w.value == id as u64 && w.flags & 0b111 == 2),
+        "status write aggregate"
+    );
+    owner.stop();
+    for _ in 0..20 {
+        owner.step();
+    }
+}
+
+// Pending native writes are not attempts: each terminal count equals the reports the device actually received,
+// even when one report's native call stays Pending for several owner steps.
+#[test]
+fn io_diag_pending_is_not_an_attempt() {
+    let n0 = std::cell::Cell::new(None);
+    let (recs, mut rig, _s, _c) = io_diag_run(150, 0, &|rel, rig: &mut Rig| {
+        let n = rig.owner.write_reports();
+        if n0.get().is_none() {
+            n0.set(Some(n));
+        }
+        rig.owner.set_gate(
+            Gate::Write,
+            n == n0.get().unwrap() + 1 && (2..8).contains(&rel),
+        );
+    });
+    rig.owner.set_gate(Gate::Write, false);
+    let per = rig.owner.reports_per_command();
+    let writes = write_records(&recs);
+    assert!(!writes.is_empty());
+    for w in &writes {
+        assert_eq!(
+            wcount(w.flags).map(usize::from),
+            per.get(&(w.value as i64)).copied(),
+            "attempts == reports received: {w:?}"
+        );
+    }
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn io_diag_pre_write_snapshot_names_the_in_flight_command() {
+    // A slow (30 ms) cue command: the retained snapshot taken before a write names output/job in flight.
+    let seen = std::cell::RefCell::new(vec![]);
+    let (_recs, mut rig, _s, _c) = io_diag_run(120, 30, &|rel, rig: &mut Rig| {
+        if rel < 60
+            && let Ok(Some(s)) = rig
+                .displays
+                .diagnostic_readiness("creator-micro", rig.clock.now())
+        {
+            seen.borrow_mut().push(s.3);
+        }
+    });
+    assert!(
+        seen.borrow()
+            .iter()
+            .any(|b| b & (diag::miss::OUTPUT_INFLIGHT | diag::miss::JOB_INFLIGHT) != 0),
+        "{:?}",
+        seen.borrow()
+    );
+    assert!(
+        _recs.iter().all(|r| r.code != Code::OutputFault),
+        "no fault path supplied these snapshots"
+    );
+    stop_owner(&mut rig);
+}
+
+// Both observation points exist: with a 30 ms write, consecutive retained snapshots straddle the write call (one
+// taken before it, one after), so a consumer can pick the latest sample at or before a deadline.
+#[test]
+fn io_diag_snapshots_straddle_each_synchronous_write() {
+    let gaps = std::cell::RefCell::new(vec![]);
+    let (_recs, mut rig, _s, _c) = io_diag_run(120, 30, &|rel, rig: &mut Rig| {
+        if (5..40).contains(&rel) {
+            let now = rig.clock.now();
+            let before = rig
+                .displays
+                .diagnostic_readiness("creator-micro", now - ms(1))
+                .unwrap();
+            let after = rig
+                .displays
+                .diagnostic_readiness("creator-micro", now)
+                .unwrap();
+            if let (Some(b), Some(a)) = (before, after) {
+                gaps.borrow_mut()
+                    .push(a.0.saturating_duration_since(b.0).as_millis());
+            }
+        }
+    });
+    // Before-write and after-write samples of the same step are 30 ms apart (the blocked call).
+    assert!(gaps.borrow().contains(&30), "{:?}", gaps.borrow());
+    stop_owner(&mut rig);
+}
+
+#[test]
+fn io_diag_zigzag_roundtrip_and_none_is_not_zero() {
+    for v in [0i64, 1, -1, 2, -2, i64::MAX, i64::MIN, 12345, -9876] {
+        assert_eq!(diag::unzigzag(diag::zigzag(v)), v);
+    }
+    assert_eq!(diag::zigzag(0), 0);
+    assert_eq!(diag::span_us(None, Some(Instant::now())), None);
+    let t = Instant::now();
+    assert_eq!(
+        diag::span_us(Some(t + ms(1)), Some(t)),
+        None,
+        "backward is unknown, never 0"
+    );
+    assert_eq!(
+        diag::origin_us(Some(t)),
+        None,
+        "disabled diagnostics: unknown, not 0"
+    );
+}
+
 // Diagnostic matrix (ignored; prints only): pending cue on/off x LED write latency x periodic refresh.
 #[test]
 #[ignore = "diagnostic matrix, prints only"]

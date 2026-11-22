@@ -6,6 +6,51 @@ use crate::display::{
 use std::cell::{Cell, RefCell};
 
 #[test]
+fn io_diag_initial_status_keeps_original_identity_across_revision_change() {
+    use crate::input_diagnostics::{Capture, Code};
+    for fail_write in [false, true] {
+        let capture = Capture::start();
+        let mut h = Harness::new();
+        h.io.auto_status.set(false);
+        h.io.write_pending.set(true);
+        h.display.start_transport().unwrap();
+        h.step();
+        assert!(h.actor.status_bytes.is_some());
+        let original = {
+            let mut s = h.actor.endpoint.shared.lock().unwrap();
+            let original = (s.epoch, s.revision);
+            s.revision += 11;
+            s.epoch.selector += 1;
+            original
+        };
+        h.io.write_pending.set(false);
+        h.io.write_error.set(fail_write);
+        h.step();
+        if !fail_write {
+            let id = h.actor.required.as_ref().unwrap().id;
+            feed(&h, json!({"id": id, "error": {"code": -42}}));
+            h.step();
+        }
+        let records = capture.records();
+        let writes: Vec<_> = records
+            .iter()
+            .filter(|r| r.code == Code::ActorWrite)
+            .collect();
+        assert_eq!(writes.len(), 1, "{records:?}");
+        for record in records
+            .iter()
+            .filter(|r| matches!(r.code, Code::ActorWrite | Code::DeviceReplyError))
+        {
+            assert_eq!(record.context.epoch, Some(original.0), "{record:?}");
+            assert_eq!(record.extra[2], Some(original.1), "{record:?}");
+        }
+        if !fail_write {
+            assert!(records.iter().any(|r| r.code == Code::DeviceReplyError));
+        }
+    }
+}
+
+#[test]
 fn diagnostics_actual_actor_frontend_receipt_and_read_fault_are_distinct() {
     use crate::input_diagnostics::{Capture, Code};
     let capture = Capture::start();
@@ -550,6 +595,9 @@ pub(super) struct Fake {
     pub(super) stop_on_read: RefCell<Option<Endpoint>>,
     pub(super) reads: RefCell<VecDeque<Result<Vec<u8>>>>,
     pub(super) writes: RefCell<Vec<Value>>,
+    /// TEST-ONLY: per returned report, the RPC id it completed into (-1 until the RPC completes).
+    pub(super) report_ids: RefCell<Vec<i64>>,
+    pending_reports: Cell<usize>,
     pub(super) output: RefCell<Vec<u8>>,
     pub(super) context: RefCell<super::test_support::FakeContext>,
 }
@@ -572,9 +620,16 @@ impl ReportIo for Device {
     }
     fn write(&self, report: &[u8]) -> Result<usize> {
         self.0.write_reports.set(self.0.write_reports.get() + 1);
+        self.0.pending_reports.set(self.0.pending_reports.get() + 1);
         let mut output = self.0.output.borrow_mut();
         output.extend_from_slice(&report[3..3 + report[2] as usize]);
         if let Ok(v) = serde_json::from_slice::<Value>(&output) {
+            let id = v["id"].as_i64().unwrap_or(-1);
+            let n = self.0.pending_reports.replace(0);
+            self.0
+                .report_ids
+                .borrow_mut()
+                .extend(std::iter::repeat_n(id, n));
             if v["method"] == "device.status" && self.0.auto_status.get() {
                 let (profile, layer) = self.0.status_selector.get();
                 let text =
@@ -705,6 +760,8 @@ impl Harness {
             stop_on_read: RefCell::new(None),
             reads: RefCell::new(VecDeque::new()),
             writes: RefCell::new(vec![]),
+            report_ids: RefCell::new(vec![]),
+            pending_reports: Cell::new(0),
             output: RefCell::new(vec![]),
             context: RefCell::new(super::test_support::FakeContext::new()),
         });

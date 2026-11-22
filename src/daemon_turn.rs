@@ -130,6 +130,9 @@ pub struct TurnController {
     clean_at: BTreeMap<String, Instant>,
     epochs: BTreeMap<String, TransportEpoch>,
     requests: BTreeMap<String, CaptureRequest>,
+    /// DIAGNOSTIC ONLY: the gesture's ORIGINAL decision deadline D for an ACCEPTED decision request (keyed by the
+    /// request it was issued as). Never consulted by control; removed with the request.
+    decision_tags: BTreeMap<String, (CaptureRequest, Instant)>,
     applied: BTreeMap<String, u64>,
     observed_at: BTreeMap<String, Instant>,
     capture_sequence: u64,
@@ -169,6 +172,66 @@ impl TurnController {
         self.live
             .get(device)
             .is_some_and(|at| *at <= now && now.duration_since(*at) <= ORDINARY_AGE)
+    }
+    /// AIDEV-NOTE: CaptureMiss (diagnostic only). Emitted once, when the controller declares an ACCEPTED decision
+    /// request expired, before its metadata is removed. The owner snapshot is time-labelled and may be older than D;
+    /// contention, absence or identity mismatch mark the bits UNKNOWN (never "clear"). Reads nothing for control.
+    fn capture_miss(&self, displays: &DisplaySet, device: &str, request: CaptureRequest) {
+        if !diag::enabled() {
+            return;
+        }
+        let Some((tagged, d)) = self.decision_tags.get(device).copied() else {
+            return;
+        };
+        if tagged != request {
+            return;
+        }
+        use diag::miss;
+        let (flags, sample_at, revision) =
+            match displays.diagnostic_readiness(device, request.expires_at) {
+                Err(crate::display::DiagnosticReadinessError::LockBusy) => {
+                    (miss::UNKNOWN | miss::LOCK_BUSY, None, None)
+                }
+                Err(crate::display::DiagnosticReadinessError::Unavailable) => {
+                    (miss::UNKNOWN, None, None)
+                }
+                Ok(None) => (miss::UNKNOWN, None, None),
+                Ok(Some((at, epoch, revision, bits, exhausted))) => {
+                    if epoch != request.epoch {
+                        (
+                            miss::UNKNOWN | miss::SAMPLE_IDENTITY_MISMATCH | miss::EPOCH_MISMATCH,
+                            Some(at),
+                            Some(revision),
+                        )
+                    } else {
+                        // Exhausted-read coverage judged against the ORIGINAL request bounds, never delivery time.
+                        let covered = exhausted
+                            .is_some_and(|e| e >= request.not_before && e < request.expires_at);
+                        let bits = bits
+                            | if covered {
+                                0
+                            } else {
+                                miss::NO_EXHAUSTED_READ_IN_WINDOW
+                            };
+                        (bits, Some(at), Some(revision))
+                    }
+                }
+            };
+        diag::emit_extra(
+            Code::CaptureMiss,
+            Context {
+                epoch: Some(request.epoch),
+                frontier: self.applied.get(device).copied(),
+                ..Default::default()
+            },
+            flags,
+            request.id.sequence,
+            [
+                diag::origin_us(Some(d)),
+                diag::origin_us(sample_at),
+                revision,
+            ],
+        );
     }
     fn timing_slot(&self, device: &str) -> Option<usize> {
         if !diag::enabled() {
@@ -384,6 +447,7 @@ impl TurnController {
             clean_at: BTreeMap::new(),
             epochs: BTreeMap::new(),
             requests: BTreeMap::new(),
+            decision_tags: BTreeMap::new(),
             applied: BTreeMap::new(),
             observed_at: BTreeMap::new(),
             capture_sequence: 0,
@@ -446,6 +510,7 @@ impl TurnController {
                 let _ = engine.reset_device(device);
                 self.clean_at.remove(device);
                 self.requests.remove(device);
+                self.decision_tags.remove(device);
                 self.applied.remove(device);
                 self.admitted.remove(device);
                 self.live.remove(device);
@@ -639,6 +704,7 @@ impl TurnController {
                     ..Default::default()
                 };
                 if now >= request.expires_at || now < request.requested_at {
+                    self.capture_miss(displays, device, request);
                     self.timing_outcome(
                         device,
                         request,
@@ -650,6 +716,7 @@ impl TurnController {
                     self.cancel_nondecisional(engine, device, now);
                     self.admitted.remove(device);
                     self.requests.remove(device);
+                    self.decision_tags.remove(device);
                     if diagnostic_timed {
                         diag::emit(Code::CaptureExpired, diagnostic, 0, request.id.sequence);
                     }
@@ -881,6 +948,7 @@ impl TurnController {
             leases.displays.release_capture(&device, token);
             leases.tokens.retain(|(id, _)| id != &device);
             self.requests.remove(&device);
+            self.decision_tags.remove(&device);
         }
         drop(leases);
         // AIDEV-NOTE: install the bounded lighting reservation [D-20, D+10) AFTER input/decision processing and
@@ -919,12 +987,16 @@ impl TurnController {
             };
             self.capture_sequence = sequence;
             // TapHoldChords decision proof: one request covering the absolute D (not_before = D, expiry D+10).
+            let mut decision_d = None;
             let (not_before, expires_at) = match engine.tap_hold_deadline(device) {
                 Some(d) if now >= d + DECISION => {
                     self.capture_sequence -= 1;
                     continue;
                 }
-                Some(d) if now + DECISION >= d => (d.max(now), d + DECISION),
+                Some(d) if now + DECISION >= d => {
+                    decision_d = Some(d);
+                    (d.max(now), d + DECISION)
+                }
                 _ => {
                     let not_before = engine
                         .next_hold_deadline(device)
@@ -948,6 +1020,15 @@ impl TurnController {
             }
             if displays.request_capture(device, request) == CaptureRequestOutcome::Pending {
                 self.requests.insert(device.clone(), request);
+                // Only an ACCEPTED decision request is tagged; rejected/background requests never are.
+                match decision_d {
+                    Some(d) if diag::enabled() => {
+                        self.decision_tags.insert(device.clone(), (request, d));
+                    }
+                    _ => {
+                        self.decision_tags.remove(device);
+                    }
+                }
             } else {
                 self.timing_outcome(
                     device,

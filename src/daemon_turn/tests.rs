@@ -74,7 +74,14 @@ struct Actor {
     epoch_busy: Rc<Cell<bool>>,
     claimed: bool,
 }
+// Scripted diagnostic readiness for controller CaptureMiss tests (None = default: Ok(None)).
+thread_local! {
+    static READINESS: RefCell<Option<crate::display::DiagnosticReadiness>> = const { RefCell::new(None) };
+}
 impl DisplaySink for Actor {
+    fn diagnostic_readiness(&self, _not_after: Instant) -> crate::display::DiagnosticReadiness {
+        READINESS.with(|r| *r.borrow()).unwrap_or(Ok(None))
+    }
     fn id(&self) -> &str {
         "pad"
     }
@@ -491,4 +498,187 @@ fn daemon_turn_actor_barrier_claim_consume_advance_release_and_busy_never_falls_
             );
         }
     }
+}
+
+// ---- CaptureMiss controller contract (fake owner; enter-native-io-diagnostics) ----
+fn miss_run(
+    readiness: Option<crate::display::DiagnosticReadiness>,
+    silent: bool,
+) -> Vec<crate::input_diagnostics::Record> {
+    use crate::input_diagnostics as diag;
+    READINESS.with(|r| *r.borrow_mut() = readiness);
+    let cfg=DeviceConfig{id:"pad".into(),path:"pad.toml".into(),definition:toml::from_str("adapter='test'\n[keys.send]\nmembers=['pad:18']\naction='send'\n[actions.send]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['shift','enter']\nhold_ms=300").unwrap()};
+    let start = Instant::now();
+    let capture = diag::Capture::start();
+    let at = Rc::new(Cell::new(start));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let mut displays = DisplaySet::new(vec![Box::new(Actor {
+        at: at.clone(),
+        start,
+        request: None,
+        calls: calls.clone(),
+        deny: false,
+        silent,
+        sample_lag: Rc::new(Cell::new(Duration::ZERO)),
+        epoch_busy: Rc::new(Cell::new(false)),
+        claimed: false,
+    })]);
+    let mut engine = Switches::new(std::slice::from_ref(&cfg), Poster(calls.clone())).unwrap();
+    let mut turns = TurnController::new(&[cfg]);
+    for ms in (0..=8).chain((10..=400).step_by(5)) {
+        at.set(start + Duration::from_millis(ms));
+        turns.service_transports(
+            &mut engine,
+            &mut displays,
+            vec![],
+            InputPollBudget {
+                deadline: at.get() + Duration::from_millis(5),
+                max_raw_frames: 128,
+            },
+            || at.get(),
+            false,
+        );
+        turns.request_captures(&mut engine, &mut displays, at.get());
+    }
+    READINESS.with(|r| *r.borrow_mut() = None);
+    let recs = capture.records();
+    recs.into_iter()
+        .filter(|r| r.code == diag::Code::CaptureMiss)
+        .collect()
+}
+
+#[test]
+fn capture_miss_controller_contract_decision_only_and_unknowns_are_explicit() {
+    use crate::input_diagnostics::miss;
+    let epoch = TransportEpoch {
+        actor: 7,
+        connection: 1,
+        selector: 1,
+    };
+    let now = Instant::now() + Duration::from_secs(3600);
+    // Silent owner: background leases expire every turn, but exactly ONE miss (the decision request).
+    let m = miss_run(None, true);
+    assert_eq!(m.len(), 1, "decision request only: {m:?}");
+    assert_eq!(
+        m[0].flags,
+        miss::UNKNOWN,
+        "no snapshot => UNKNOWN, never clear: {m:?}"
+    );
+    assert!(m[0].extra[0].is_some() && m[0].extra[1].is_none() && m[0].extra[2].is_none());
+    // Lock busy.
+    let m = miss_run(
+        Some(Err(crate::display::DiagnosticReadinessError::LockBusy)),
+        true,
+    );
+    assert_eq!(m[0].flags, miss::UNKNOWN | miss::LOCK_BUSY);
+    let m = miss_run(
+        Some(Err(crate::display::DiagnosticReadinessError::Unavailable)),
+        true,
+    );
+    assert_eq!(
+        m[0].flags,
+        miss::UNKNOWN,
+        "unavailable is not lock contention"
+    );
+    // Identity mismatch (other epoch): unknown + mismatch, the stale bits are NOT reported as current.
+    let other = TransportEpoch {
+        connection: 9,
+        ..epoch
+    };
+    let m = miss_run(
+        Some(Ok(Some((now, other, 4, miss::OUTPUT_INFLIGHT, None)))),
+        true,
+    );
+    assert_eq!(
+        m[0].flags,
+        miss::UNKNOWN | miss::SAMPLE_IDENTITY_MISMATCH | miss::EPOCH_MISMATCH,
+        "{m:?}"
+    );
+    // Same epoch, no exhausted read inside the ORIGINAL request bounds.
+    let m = miss_run(
+        Some(Ok(Some((now, epoch, 4, miss::JOB_INFLIGHT, None)))),
+        true,
+    );
+    assert_eq!(
+        m[0].flags,
+        miss::JOB_INFLIGHT | miss::NO_EXHAUSTED_READ_IN_WINDOW,
+        "{m:?}"
+    );
+    // Exhausted read long after the window (delivery-time) does not count as coverage.
+    let m = miss_run(Some(Ok(Some((now, epoch, 4, 0, Some(now))))), true);
+    assert_eq!(m[0].flags, miss::NO_EXHAUSTED_READ_IN_WINDOW, "{m:?}");
+    // Not silent: captures are consumed, the hold fires, no miss at all.
+    assert!(miss_run(None, false).is_empty());
+}
+
+#[test]
+fn capture_miss_tag_is_bound_to_the_exact_accepted_request() {
+    // The tag is keyed by the device but MUST match the expiring request exactly: a different request expiring under
+    // the same device key (replaced/background) never emits a miss with the decision's D.
+    use crate::input_diagnostics as diag;
+    let cfg=DeviceConfig{id:"pad".into(),path:"pad.toml".into(),definition:toml::from_str("adapter='test'\n[keys.send]\nmembers=['pad:18']\naction='send'\n[actions.send]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['shift','enter']\nhold_ms=300").unwrap()};
+    let start = Instant::now();
+    let capture = diag::Capture::start();
+    let at = Rc::new(Cell::new(start));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let mut displays = DisplaySet::new(vec![Box::new(Actor {
+        at: at.clone(),
+        start,
+        request: None,
+        calls: calls.clone(),
+        deny: false,
+        silent: true,
+        sample_lag: Rc::new(Cell::new(Duration::ZERO)),
+        epoch_busy: Rc::new(Cell::new(false)),
+        claimed: false,
+    })]);
+    let mut engine = Switches::new(std::slice::from_ref(&cfg), Poster(calls.clone())).unwrap();
+    let mut turns = TurnController::new(&[cfg]);
+    for ms in (0..=8).chain((10..=300).step_by(5)) {
+        at.set(start + Duration::from_millis(ms));
+        turns.service_transports(
+            &mut engine,
+            &mut displays,
+            vec![],
+            InputPollBudget {
+                deadline: at.get() + Duration::from_millis(5),
+                max_raw_frames: 128,
+            },
+            || at.get(),
+            false,
+        );
+        turns.request_captures(&mut engine, &mut displays, at.get());
+    }
+    // Swap the in-flight decision request for a different (replaced) one under the same device key.
+    let tagged = *turns
+        .decision_tags
+        .get("pad")
+        .expect("decision request tagged");
+    let mut other = tagged.0;
+    other.id.sequence += 1000;
+    turns.requests.insert("pad".into(), other);
+    for ms in (305..=400).step_by(5) {
+        at.set(start + Duration::from_millis(ms));
+        turns.service_transports(
+            &mut engine,
+            &mut displays,
+            vec![],
+            InputPollBudget {
+                deadline: at.get() + Duration::from_millis(5),
+                max_raw_frames: 128,
+            },
+            || at.get(),
+            false,
+        );
+        turns.request_captures(&mut engine, &mut displays, at.get());
+    }
+    let misses: Vec<_> = capture
+        .records()
+        .into_iter()
+        .filter(|r| r.code == diag::Code::CaptureMiss)
+        .collect();
+    assert!(
+        misses.iter().all(|m| m.value != other.id.sequence),
+        "replaced request never reported as the decision: {misses:?}"
+    );
 }

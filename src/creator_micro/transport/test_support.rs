@@ -198,6 +198,40 @@ impl CreatorDriver {
     pub(crate) fn write_reports(&self) -> usize {
         self.io.write_reports.get()
     }
+    /// TEST-ONLY: (id, method) of the completed RPC writes so far (decoded by the fake device).
+    pub(crate) fn written_commands(&self) -> Vec<(i64, String)> {
+        self.io
+            .writes
+            .borrow()
+            .iter()
+            .map(|v| {
+                (
+                    v["id"].as_i64().unwrap_or(-1),
+                    v["method"].as_str().unwrap_or("?").to_string(),
+                )
+            })
+            .collect()
+    }
+    /// TEST-ONLY: number of 64-byte reports the fake device received per completed RPC id.
+    pub(crate) fn reports_per_command(&self) -> std::collections::BTreeMap<i64, usize> {
+        self.io
+            .report_ids
+            .borrow()
+            .iter()
+            .fold(Default::default(), |mut m, id| {
+                *m.entry(*id).or_default() += 1;
+                m
+            })
+    }
+    /// TEST-ONLY: make the next native writes fail (Ready(Err)) or never return (Pending).
+    pub(crate) fn set_write_error(&self, on: bool) {
+        self.io.write_error.set(on);
+    }
+    /// TEST-ONLY: hold the Endpoint's shared lock (models Actor/main contention) while `f` runs.
+    pub(crate) fn with_shared_locked<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _g = self.actor.endpoint.shared.lock().unwrap();
+        f()
+    }
     /// TEST-ONLY: methods of the completed RPC writes so far (decoded by the fake device).
     pub(crate) fn written_methods(&self) -> Vec<String> {
         self.io

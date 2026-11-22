@@ -68,6 +68,60 @@ struct Shared {
     hard_generation: u64,
     drain_seq: u64,
     drain: Option<crate::display::DrainFence>,
+    /// AIDEV-NOTE: DIAGNOSTIC-ONLY Actor readiness snapshot (enter-native-io-diagnostics). Written only when
+    /// diagnostics are enabled, at existing Actor observation points; NEVER read by readiness/control logic.
+    /// The two most recent snapshots (older, newer), so a consumer can pick the latest one taken no later than
+    /// a deadline instead of only a post-write sample.
+    diag_ready: [Option<ReadySnapshot>; 2],
+}
+/// Actor-local readiness facts copied at an observation point (bit layout: docs/input-diagnostics.md CaptureMiss).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadySnapshot {
+    pub at: Instant,
+    pub epoch: TransportEpoch,
+    pub revision: u64,
+    pub bits: u16,
+    /// Last exhausted empty read this snapshot knew of (Actor clock).
+    pub exhausted_at: Option<Instant>,
+}
+use crate::input_diagnostics::miss;
+/// ActorWrite flags: bits 0-2 method, bits 3-4 outcome, bit 5 count valid, bits 6-15 report attempts (10 bits).
+pub(crate) mod write_flags {
+    pub const METHOD_RGBCFG: u16 = 0;
+    pub const METHOD_THSTATUS: u16 = 1;
+    pub const METHOD_STATUS: u16 = 2;
+    pub const METHOD_OTHER: u16 = 7;
+    pub const OUTCOME_COMPLETE: u16 = 0 << 3;
+    pub const OUTCOME_FAILED: u16 = 1 << 3;
+    pub const OUTCOME_ABORTED: u16 = 2 << 3;
+    pub const COUNT_VALID: u16 = 1 << 5;
+    pub const COUNT_SHIFT: u16 = 6;
+    pub const COUNT_MAX: u16 = (1 << 10) - 1;
+    pub fn method(m: &str) -> u16 {
+        match m {
+            "v.oai.rgbcfg" => METHOD_RGBCFG,
+            "v.oai.thstatus" => METHOD_THSTATUS,
+            "device.status" => METHOD_STATUS,
+            _ => METHOD_OTHER,
+        }
+    }
+}
+/// Per-command write accounting (diagnostic only; None when diagnostics are off).
+#[derive(Clone, Copy, Debug, Default)]
+struct WriteStats {
+    first: Option<Instant>,
+    last: Option<Instant>,
+    max_call: Option<Duration>,
+    attempts: u32,
+}
+impl WriteStats {
+    fn call(&mut self, start: Instant, end: Instant) {
+        self.first.get_or_insert(start);
+        self.last = Some(end);
+        let d = end.saturating_duration_since(start);
+        self.max_call = Some(self.max_call.map_or(d, |m| m.max(d)));
+        self.attempts = self.attempts.saturating_add(1);
+    }
 }
 impl Shared {
     /// Record a hard fault. Exhaustion is a counter fault, never a wrap.
@@ -169,12 +223,34 @@ impl Endpoint {
                 hard_generation: 0,
                 drain_seq: 0,
                 drain: None,
+                diag_ready: [None, None],
             })),
             stop: Arc::new(AtomicBool::new(false)),
         }
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+    /// DIAGNOSTIC ONLY: the latest retained readiness snapshot taken at or before `not_after` (else the oldest
+    /// retained one, still labelled by its own time). Never used for control.
+    pub(crate) fn diagnostic_snapshot(
+        &self,
+        not_after: Instant,
+    ) -> Result<Option<ReadySnapshot>, crate::display::DiagnosticReadinessError> {
+        let s = self.shared.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => {
+                crate::display::DiagnosticReadinessError::LockBusy
+            }
+            std::sync::TryLockError::Poisoned(_) => {
+                crate::display::DiagnosticReadinessError::Unavailable
+            }
+        })?;
+        let [older, newer] = s.diag_ready;
+        Ok(newer
+            .filter(|r| r.at <= not_after)
+            .or(older.filter(|r| r.at <= not_after))
+            .or(older)
+            .or(newer))
     }
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -537,6 +613,10 @@ impl<D: Discovery> Factory for HidFactory<D> {
 struct Required {
     id: i64,
     deadline: Instant,
+    /// Diagnostic: original send-complete instant, epoch and revision of the status command.
+    sent_at: Option<Instant>,
+    epoch: TransportEpoch,
+    revision: u64,
 }
 struct OptionalReply {
     id: i64,
@@ -544,6 +624,8 @@ struct OptionalReply {
     epoch: TransportEpoch,
     revision: u64,
     confirmed_at: Option<Instant>,
+    /// Diagnostic: when the last report of this command returned (Actor clock).
+    sent_at: Option<Instant>,
 }
 struct OutputTx {
     id: i64,
@@ -554,6 +636,7 @@ struct OutputTx {
     index: usize,
     clears: u16,
     final_frame: bool,
+    stats: WriteStats,
 }
 struct FrameJob {
     epoch: TransportEpoch,
@@ -569,6 +652,9 @@ struct Actor {
     closing: bool,
     retry_at: Option<Instant>,
     status_bytes: Option<(i64, Vec<Vec<u8>>, usize)>,
+    status_stats: WriteStats,
+    /// Diagnostic-only identity captured before the first status write, never retagged on completion.
+    status_origin: Option<(TransportEpoch, u64)>,
     output: Option<OutputTx>,
     job: Option<FrameJob>,
     optional: VecDeque<OptionalReply>,
@@ -581,6 +667,20 @@ struct Actor {
     partial_hard: bool,
 }
 
+/// DeviceReplyError flags: bits 0-2 method (as ActorWrite), bit 3 required (status) vs optional, bit 4 code valid.
+fn reply_flags(method: &str, required: bool, error: &Value) -> u16 {
+    write_flags::method(method)
+        | (u16::from(required) << 3)
+        | (u16::from(reply_code(error).is_some()) << 4)
+}
+/// Zig-zag encoded integer `code` (top-level integer error, or `error.code`); None if absent/non-integer.
+/// Never strings, messages or payloads.
+fn reply_code(error: &Value) -> Option<u64> {
+    error
+        .as_i64()
+        .or_else(|| error.get("code").and_then(Value::as_i64))
+        .map(diag::zigzag)
+}
 fn reports(method: &str, params: Value, id: i64) -> Result<Vec<Vec<u8>>> {
     let bytes = serde_json::to_vec(&json!({"method":method,"id":id,"params":params}))?;
     if bytes.len() > ACC_CAP {
@@ -608,6 +708,8 @@ impl Actor {
             closing: false,
             retry_at: None,
             status_bytes: None,
+            status_stats: WriteStats::default(),
+            status_origin: None,
             output: None,
             job: None,
             optional: VecDeque::new(),
@@ -738,13 +840,145 @@ impl Actor {
             soft_gap,
         });
     }
+    /// Diagnostic clock read: only when diagnostics are enabled (no clock reads on the default-off path).
+    fn diag_now(&self) -> Option<Instant> {
+        if !diag::enabled() {
+            return None;
+        }
+        self.pad.as_ref().map(|p| (p.clock)())
+    }
+    /// One synchronous native write, timed for diagnostics only. Ordering/result are unchanged.
+    /// Associated (not &self) so callers can borrow the in-flight command's stats disjointly.
+    fn timed_write(pad: &Pad, report: &[u8], stats: &mut WriteStats) -> Poll<Result<usize>> {
+        let on = diag::enabled();
+        let start = on.then(|| (pad.clock)());
+        let result = pad.dev.actor_write(report);
+        // Pending = the call has not returned: no attempt/latency is recorded (unknown, never 0).
+        if let (Some(start), Poll::Ready(_)) = (start, &result) {
+            stats.call(start, (pad.clock)());
+        }
+        result
+    }
+    /// Terminal ActorWrite aggregate for one command. Emitted BEFORE state is failed/retired.
+    fn emit_write(
+        &self,
+        id: i64,
+        method: &str,
+        epoch: TransportEpoch,
+        revision: u64,
+        stats: WriteStats,
+        outcome: u16,
+    ) {
+        if !diag::enabled() {
+            return;
+        }
+        let frontier = self.endpoint.shared.try_lock().ok().map(|s| s.frontier);
+        let (count_bits, count) = if stats.attempts <= u32::from(write_flags::COUNT_MAX) {
+            (write_flags::COUNT_VALID, stats.attempts as u16)
+        } else {
+            (0, 0)
+        };
+        diag::emit_extra(
+            Code::ActorWrite,
+            diag::Context {
+                epoch: Some(epoch),
+                frontier,
+                ..Default::default()
+            },
+            write_flags::method(method)
+                | outcome
+                | count_bits
+                | (count << write_flags::COUNT_SHIFT),
+            u64::try_from(id).unwrap_or(0),
+            [
+                diag::span_us(stats.first, stats.last),
+                stats
+                    .max_call
+                    .map(|d| d.as_micros().min(u64::MAX as u128) as u64),
+                Some(revision),
+            ],
+        );
+    }
+    /// Diagnostic-only readiness snapshot at an existing observation point (caller holds the shared lock).
+    fn snapshot_ready(&self, s: &mut Shared, at: Option<Instant>) {
+        let Some(at) = at else { return };
+        let mut bits = 0;
+        if s.completed_revision != s.revision {
+            bits |= miss::REVISION_PENDING;
+        }
+        if self.output.is_some() {
+            bits |= miss::OUTPUT_INFLIGHT;
+        }
+        if self.job.is_some() {
+            bits |= miss::JOB_INFLIGHT;
+        }
+        if self.required.is_some() {
+            bits |= miss::REQUIRED_WAITING;
+        }
+        if self.status_bytes.is_some() {
+            bits |= miss::STATUS_SENDING;
+        }
+        if s.clear_bits != 0 {
+            bits |= miss::CLEARS_PENDING;
+        }
+        if s.quarantined != 0 {
+            bits |= miss::QUARANTINED;
+        }
+        if s.overflow.is_some() {
+            bits |= miss::OVERFLOW;
+        }
+        if s.partial {
+            bits |= miss::PARTIAL;
+        }
+        if s.continuity != InputContinuity::Continuous {
+            bits |= miss::NOT_CONTINUOUS;
+        }
+        if self.optional.iter().any(|r| r.confirmed_at.is_none()) {
+            bits |= miss::OPTIONAL_REPLY_OUTSTANDING;
+        }
+        let snap = ReadySnapshot {
+            at,
+            epoch: s.epoch,
+            revision: s.revision,
+            bits,
+            exhausted_at: s.last_empty,
+        };
+        s.diag_ready = [s.diag_ready[1], Some(snap)];
+    }
     fn fail(&mut self, code: DiagnosticCode, now: Instant) {
         self.fail_detail(code, now, None);
     }
     fn fail_detail(&mut self, code: DiagnosticCode, now: Instant, detail: Option<(Code, u64)>) {
         self.blocked_write = None;
+        if let Some(tx) = &self.output {
+            let outcome = if code == DiagnosticCode::OutputFailed {
+                write_flags::OUTCOME_FAILED
+            } else {
+                write_flags::OUTCOME_ABORTED
+            };
+            self.emit_write(tx.id, tx.method, tx.epoch, tx.revision, tx.stats, outcome);
+        }
+        if let Some((id, _, _)) = &self.status_bytes
+            && let Some((epoch, revision)) = self.status_origin
         {
+            let outcome = if code == DiagnosticCode::OutputFailed {
+                write_flags::OUTCOME_FAILED
+            } else {
+                write_flags::OUTCOME_ABORTED
+            };
+            self.emit_write(
+                *id,
+                "device.status",
+                epoch,
+                revision,
+                self.status_stats,
+                outcome,
+            );
+        }
+        {
+            let at = self.diag_now();
             let mut s = self.endpoint.shared.lock().unwrap();
+            self.snapshot_ready(&mut s, at);
             if let Some((cause, value)) = detail {
                 diag::emit(cause, s.diagnostic_context(), 0, value);
             } else if code == DiagnosticCode::OutputFailed {
@@ -770,6 +1004,8 @@ impl Actor {
         }
         self.required = None;
         self.status_bytes = None;
+        self.status_stats = WriteStats::default();
+        self.status_origin = None;
         if let Some(tx) = self.output.take() {
             self.endpoint.shared.lock().unwrap().uncertain_clears |= tx.clears;
         }
@@ -825,6 +1061,14 @@ impl Actor {
                 self.shutdown_prepared = true;
             }
             if let Some(tx) = self.output.take() {
+                self.emit_write(
+                    tx.id,
+                    tx.method,
+                    tx.epoch,
+                    tx.revision,
+                    tx.stats,
+                    write_flags::OUTCOME_ABORTED,
+                );
                 self.endpoint.shared.lock().unwrap().uncertain_clears |= tx.clears;
                 if tx.index > 0 {
                     self.shutdown_prepared = true;
@@ -868,21 +1112,28 @@ impl Actor {
                         index: 0,
                         clears: bits,
                         final_frame: false,
+                        stats: WriteStats::default(),
                     });
                 }
             }
             if let Some(tx) = &mut self.shutdown_clear {
-                match self
-                    .pad
-                    .as_ref()
-                    .unwrap()
-                    .dev
-                    .actor_write(&tx.reports[tx.index])
-                {
+                match Self::timed_write(
+                    self.pad.as_ref().unwrap(),
+                    &tx.reports[tx.index],
+                    &mut tx.stats,
+                ) {
                     Poll::Pending => return false,
                     Poll::Ready(Ok(n)) if n == REPORT_SIZE => tx.index += 1,
                     _ => {
                         let tx = self.shutdown_clear.take().unwrap();
+                        self.emit_write(
+                            tx.id,
+                            tx.method,
+                            tx.epoch,
+                            tx.revision,
+                            tx.stats,
+                            write_flags::OUTCOME_FAILED,
+                        );
                         self.endpoint.shared.lock().unwrap().uncertain_clears |= tx.clears;
                         self.fail(DiagnosticCode::OutputFailed, now);
                         return false;
@@ -892,6 +1143,16 @@ impl Actor {
                     return false;
                 }
                 let at = (self.pad.as_ref().unwrap().clock)();
+                if let Some(tx) = &self.shutdown_clear {
+                    self.emit_write(
+                        tx.id,
+                        tx.method,
+                        tx.epoch,
+                        tx.revision,
+                        tx.stats,
+                        write_flags::OUTCOME_COMPLETE,
+                    );
+                }
                 self.endpoint
                     .shared
                     .lock()
@@ -971,6 +1232,7 @@ impl Actor {
                         s.desired = None;
                         s.desired_epoch = None;
                         s.completed_revision = s.revision;
+                        self.status_origin = diag::enabled().then_some((s.epoch, s.revision));
                         s.last_empty = None;
                         s.partial = false;
                         s.continuity = InputContinuity::Unknown;
@@ -987,6 +1249,7 @@ impl Actor {
                         self.endpoint.stop();
                         return false;
                     };
+                    self.status_stats = WriteStats::default();
                     self.status_bytes =
                         Some((id, reports("device.status", json!(null), id).unwrap(), 0));
                 }
@@ -997,7 +1260,11 @@ impl Actor {
             return false;
         }
         if let Some((id, reports, index)) = &mut self.status_bytes {
-            match self.pad.as_ref().unwrap().dev.actor_write(&reports[*index]) {
+            match Self::timed_write(
+                self.pad.as_ref().unwrap(),
+                &reports[*index],
+                &mut self.status_stats,
+            ) {
                 Poll::Pending => {
                     self.blocked_write = Some(reports[*index].clone());
                     return false;
@@ -1013,9 +1280,27 @@ impl Actor {
             self.blocked_write = None;
             if *index == reports.len() {
                 let at = (self.pad.as_ref().unwrap().clock)();
+                let id = *id;
+                let (epoch, revision) = {
+                    let s = self.endpoint.shared.lock().unwrap();
+                    (s.epoch, s.revision)
+                };
+                let (epoch, revision) = self.status_origin.unwrap_or((epoch, revision));
+                self.emit_write(
+                    id,
+                    "device.status",
+                    epoch,
+                    revision,
+                    self.status_stats,
+                    write_flags::OUTCOME_COMPLETE,
+                );
+                self.status_stats = WriteStats::default();
                 self.required = Some(Required {
-                    id: *id,
+                    id,
                     deadline: at + Duration::from_millis(700),
+                    sent_at: Some(at),
+                    epoch,
+                    revision,
                 });
                 self.endpoint
                     .shared
@@ -1024,6 +1309,7 @@ impl Actor {
                     .observation
                     .last_output_success = Some(at);
                 self.status_bytes = None;
+                self.status_origin = None;
             }
             return false;
         }
@@ -1243,8 +1529,22 @@ impl Actor {
                 return false;
             }
         }
+        if diag::enabled() {
+            // Before output: the read cycle's own readiness view.
+            let at = self.diag_now();
+            if let Ok(mut s) = self.endpoint.shared.try_lock() {
+                self.snapshot_ready(&mut s, at);
+            }
+        }
         if !self.closing && self.required.is_none() && exhausted {
             self.output_step(now);
+            if diag::enabled() {
+                // After the (synchronous) write call returned.
+                let at = self.diag_now();
+                if let Ok(mut s) = self.endpoint.shared.try_lock() {
+                    self.snapshot_ready(&mut s, at);
+                }
+            }
         }
         false
     }
@@ -1368,11 +1668,20 @@ impl Actor {
                 index: 0,
                 clears: bits,
                 final_frame,
+                stats: WriteStats::default(),
             });
         }
         let epoch = self.endpoint.shared.lock().unwrap().epoch;
         if self.output.as_ref().is_some_and(|tx| tx.epoch != epoch) {
             let tx = self.output.take().unwrap();
+            self.emit_write(
+                tx.id,
+                tx.method,
+                tx.epoch,
+                tx.revision,
+                tx.stats,
+                write_flags::OUTCOME_ABORTED,
+            );
             if tx.index > 0 {
                 self.endpoint.shared.lock().unwrap().uncertain_clears |= tx.clears;
                 self.fail(DiagnosticCode::OutputFailed, now);
@@ -1382,13 +1691,11 @@ impl Actor {
             return;
         }
         let tx = self.output.as_mut().unwrap();
-        match self
-            .pad
-            .as_ref()
-            .unwrap()
-            .dev
-            .actor_write(&tx.reports[tx.index])
-        {
+        match Self::timed_write(
+            self.pad.as_ref().unwrap(),
+            &tx.reports[tx.index],
+            &mut tx.stats,
+        ) {
             Poll::Pending => {
                 self.blocked_write = Some(tx.reports[tx.index].clone());
                 return;
@@ -1403,6 +1710,14 @@ impl Actor {
         if tx.index == tx.reports.len() {
             let tx = self.output.take().unwrap();
             let at = (self.pad.as_ref().unwrap().clock)();
+            self.emit_write(
+                tx.id,
+                tx.method,
+                tx.epoch,
+                tx.revision,
+                tx.stats,
+                write_flags::OUTCOME_COMPLETE,
+            );
             {
                 let mut s = self.endpoint.shared.lock().unwrap();
                 s.observation.last_output_success = Some(at);
@@ -1429,6 +1744,7 @@ impl Actor {
                 epoch: tx.epoch,
                 revision: tx.revision,
                 confirmed_at: None,
+                sent_at: Some(at),
             });
             if tx.final_frame {
                 self.job = None;
@@ -1469,7 +1785,24 @@ impl Actor {
             if value.get("method").is_some_and(|m| m != reply.method) {
                 return;
             }
-            if value.get("error").is_some() {
+            if let Some(error) = value.get("error") {
+                if diag::enabled() {
+                    diag::emit_extra(
+                        Code::DeviceReplyError,
+                        diag::Context {
+                            epoch: Some(reply.epoch),
+                            frontier: Some(s.frontier),
+                            ..Default::default()
+                        },
+                        reply_flags(reply.method, false, error),
+                        u64::try_from(reply.id).unwrap_or(0),
+                        [
+                            diag::span_us(reply.sent_at, Some(frame.observed_at)),
+                            reply_code(error),
+                            Some(reply.revision),
+                        ],
+                    );
+                }
                 if reply.epoch == s.epoch && reply.revision == s.revision {
                     s.observation.last_failure = Some(TypedFailure {
                         code: DiagnosticCode::OutputFailed,
@@ -1497,6 +1830,26 @@ impl Actor {
                     ))
                 })
                 .filter(|(_, l)| *l > 0);
+            if let (Some(error), Some(req)) = (value.get("error"), self.required.as_ref())
+                && diag::enabled()
+            {
+                let frontier = self.endpoint.shared.try_lock().ok().map(|s| s.frontier);
+                diag::emit_extra(
+                    Code::DeviceReplyError,
+                    diag::Context {
+                        epoch: Some(req.epoch),
+                        frontier,
+                        ..Default::default()
+                    },
+                    reply_flags("device.status", true, error),
+                    u64::try_from(req.id).unwrap_or(0),
+                    [
+                        diag::span_us(req.sent_at, Some(frame.observed_at)),
+                        reply_code(error),
+                        Some(req.revision),
+                    ],
+                );
+            }
             if value.get("error").is_some()
                 || value.get("m").is_some()
                 || value.get("method").is_some_and(|m| m != "device.status")

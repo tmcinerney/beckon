@@ -94,6 +94,12 @@ pub enum Code {
     ExpiryOwner,
     /// TapHoldChords decision window ended without a valid covering proof: gesture cancelled, no output.
     TimingCancel,
+    /// One terminal aggregate per Creator command write (see docs: command WRITE span, not device completion).
+    ActorWrite,
+    /// A TapHoldChords DECISION capture request expired unclaimed; time-labelled Actor readiness snapshot.
+    CaptureMiss,
+    /// The device replied with an error to a Beckon command; redacted numeric metadata only.
+    DeviceReplyError,
 }
 
 /// `frontier` is a batch frontier except at Actor/frontend original-record sites.
@@ -193,6 +199,44 @@ impl Sink {
             extra: [None; 3],
         });
     }
+    /// Single typed record with explicit extras (same expiry/try-lock/rate/queue checks as `push`).
+    fn push_extra(
+        &self,
+        code: Code,
+        context: Context,
+        flags: u16,
+        value: u64,
+        extra: [Option<u64>; 3],
+        now: Instant,
+    ) {
+        if self.accepting(|| now).is_none() {
+            return;
+        }
+        let Ok(mut b) = self.buffer.try_lock() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if now.saturating_duration_since(b.window) >= Duration::from_secs(1) {
+            b.window = now;
+            b.count = 0;
+        }
+        if b.count >= RATE || b.records.len() == CAPACITY {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        b.count += 1;
+        b.records.push_back(Record {
+            code,
+            context,
+            flags,
+            value,
+            elapsed_us: now
+                .saturating_duration_since(self.start)
+                .as_micros()
+                .min(u64::MAX as u128) as u64,
+            extra,
+        });
+    }
     fn drain(&self) -> Vec<Record> {
         // Writer/test only: bounded allocation, never on an input owner path.
         self.buffer.lock().unwrap().records.drain(..).collect()
@@ -252,6 +296,58 @@ pub fn enabled() -> bool {
 }
 pub fn emit(code: Code, context: Context, flags: u16, value: u64) {
     with_sink(|s, now| s.push(code, context, flags, value, now));
+}
+/// CaptureMiss flag bits (documented in docs/input-diagnostics.md). Snapshot facts are labelled by sample time;
+/// 13/14/15 mean the readiness bits are NOT known (never read as "clear").
+pub mod miss {
+    pub const REVISION_PENDING: u16 = 1 << 0;
+    pub const OUTPUT_INFLIGHT: u16 = 1 << 1;
+    pub const JOB_INFLIGHT: u16 = 1 << 2;
+    pub const REQUIRED_WAITING: u16 = 1 << 3;
+    pub const STATUS_SENDING: u16 = 1 << 4;
+    pub const CLEARS_PENDING: u16 = 1 << 5;
+    pub const QUARANTINED: u16 = 1 << 6;
+    pub const OVERFLOW: u16 = 1 << 7;
+    pub const PARTIAL: u16 = 1 << 8;
+    pub const NOT_CONTINUOUS: u16 = 1 << 9;
+    pub const OPTIONAL_REPLY_OUTSTANDING: u16 = 1 << 10;
+    pub const NO_EXHAUSTED_READ_IN_WINDOW: u16 = 1 << 11;
+    pub const EPOCH_MISMATCH: u16 = 1 << 12;
+    pub const UNKNOWN: u16 = 1 << 13;
+    pub const LOCK_BUSY: u16 = 1 << 14;
+    pub const SAMPLE_IDENTITY_MISMATCH: u16 = 1 << 15;
+}
+/// AIDEV-NOTE: native-I/O diagnostics (enter-native-io-diagnostics). One record, explicit extras; never
+/// mutates an already-emitted record. Read-only: nothing here feeds control decisions.
+pub fn emit_extra(code: Code, context: Context, flags: u16, value: u64, extra: [Option<u64>; 3]) {
+    with_sink(|s, now| s.push_extra(code, context, flags, value, extra, now));
+}
+/// Microseconds of `at` since the active sink's origin; None when disabled/expired, unknown, or pre-origin
+/// (never saturated to 0).
+pub fn origin_us(at: Option<Instant>) -> Option<u64> {
+    let mut out = None;
+    with_sink(|s, _| {
+        out = at
+            .filter(|at| *at >= s.start)
+            .map(|at| at.duration_since(s.start).as_micros().min(u64::MAX as u128) as u64);
+    });
+    out
+}
+/// Duration in µs, None if unknown or backward.
+pub fn span_us(from: Option<Instant>, to: Option<Instant>) -> Option<u64> {
+    match (from, to) {
+        (Some(a), Some(b)) if b >= a => {
+            Some(b.duration_since(a).as_micros().min(u64::MAX as u128) as u64)
+        }
+        _ => None,
+    }
+}
+/// Reversible signed encoding for a device error code: zig-zag (0->0, -1->1, 1->2, -2->3 ...).
+pub fn zigzag(code: i64) -> u64 {
+    ((code << 1) ^ (code >> 63)) as u64
+}
+pub fn unzigzag(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 pub fn current(code: Code, flags: u16, value: u64) {
     if enabled() {
@@ -875,6 +971,72 @@ mod tests {
                 [listen, post]
             );
         }
+    }
+    #[test]
+    fn native_io_decoder_fixture_records() {
+        let context = Context {
+            epoch: Some(TransportEpoch {
+                actor: 12,
+                connection: 3,
+                selector: 4,
+            }),
+            frontier: Some(7),
+            control: 8,
+            slot: 0,
+        };
+        let cases = [
+            (
+                Code::ActorWrite,
+                (10 << 6) | (1 << 5),
+                [Some(330_000), Some(30_000), Some(7)],
+            ),
+            (
+                Code::ActorWrite,
+                (2 << 6) | (1 << 5) | (1 << 3) | 1,
+                [Some(60_000), Some(30_000), Some(7)],
+            ),
+            (
+                Code::CaptureMiss,
+                1 | 2 | 4 | (1 << 11),
+                [Some(1_300_000), Some(1_299_000), Some(7)],
+            ),
+            (
+                Code::CaptureMiss,
+                (1 << 13) | (1 << 14),
+                [Some(1_300_000), None, None],
+            ),
+            (
+                Code::DeviceReplyError,
+                1 | (1 << 4),
+                [Some(1_000), Some(0), Some(7)],
+            ),
+            (
+                Code::DeviceReplyError,
+                2 | (1 << 3) | (1 << 4),
+                [Some(2_000), Some(zigzag(-42)), Some(7)],
+            ),
+            (Code::DeviceReplyError, 1, [None, None, Some(7)]),
+        ];
+        let mut bytes = Vec::new();
+        for (code, flags, extra) in cases {
+            write_record(
+                &mut bytes,
+                Record {
+                    code,
+                    context,
+                    flags,
+                    value: 19,
+                    elapsed_us: 42,
+                    extra,
+                },
+            )
+            .unwrap();
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(text.lines().count(), 7);
+        assert!(text.contains("Some(0)"));
+        assert!(text.contains("None"));
+        print!("{text}");
     }
     #[test]
     fn diagnostics_payload_has_no_text_channel_and_writer_runs_after_enqueue() {

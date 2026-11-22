@@ -1223,6 +1223,14 @@ impl DisplaySink for CreatorMicroDisplay {
     fn reserve_lighting(&mut self, window: Option<(Instant, Instant)>) {
         self.reservation = window;
     }
+    fn diagnostic_readiness(&self, not_after: Instant) -> crate::display::DiagnosticReadiness {
+        match &self.transport {
+            None => Ok(None),
+            Some(e) => e
+                .diagnostic_snapshot(not_after)
+                .map(|o| o.map(|r| (r.at, r.epoch, r.revision, r.bits, r.exhausted_at))),
+        }
+    }
     fn release_capture(&mut self, token: CaptureToken) {
         if let Some(e) = &self.transport {
             e.release(token);

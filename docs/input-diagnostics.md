@@ -217,6 +217,95 @@ work or anything outside `State::step`); `previous body-end - previous entry` la
 means that turn's own body ran long. Neither identifies the cause inside that span.
 Turn ids, request sequences and physical frontiers are distinct identifiers.
 
+## Enter decision and native I/O records (diagnostic only)
+
+These four codes extend the same opt-in 120 s stream. They are appended after `ExpiryOwner` in this order, so every
+earlier code keeps its ordinal: `TimingCancel`, `ActorWrite`, `CaptureMiss`, `DeviceReplyError`. All share the
+existing 128 records/s and 256-record queue with every other record, use try-lock only, and are dropped (counted)
+rather than waited for. None of them is read by any control, capture, watchdog or cleanup path. Times in `extra` are
+microseconds from the capture origin (`us` origin) unless stated; `None` is unknown and is never written as `0`.
+A timestamp before the origin, or a backward interval, is `None`.
+
+### `TimingCancel`
+
+A TapHoldChords gesture was cancelled with no output. `control` = one-based control ordinal. `flags` = 0: the
+decision window D+10 ms elapsed without a covering capture proof; 1: a hard input fault (changed hard generation)
+invalidated the held gesture, `value` = that generation. Any other `flags` value is undefined (report as unknown).
+
+### `ActorWrite`
+
+One terminal record per Creator command write: the lighting `v.oai.rgbcfg`/`v.oai.thstatus` commands, the
+`device.status` request and the shutdown clear. It is never emitted per 64-byte report.
+
+- `value` = the command's RPC id. Context = the command's ORIGINAL epoch and the owner's current frontier.
+- `extra` = [command write span µs, maximum single write-call µs, ORIGINAL revision].
+  - *Write span* = first attempted report's call start to last returned call end. It includes reads, scheduling and
+    preemption between reports, and excludes waiting for any reply.
+  - *Call time* = one `actor_write` entry to return. On macOS this is hidapi `IOHIDDeviceSetReport`, which Apple
+    documents as synchronous until the report is issued. It can still include preemption, driver or mutex time; it
+    is not wire or device time, and span minus max does not isolate scheduling.
+- `flags`:
+  - bits 0–2 method: 0 `v.oai.rgbcfg`, 1 `v.oai.thstatus`, 2 `device.status`, 7 other
+  - bits 3–4 outcome: 0 complete (every report call returned the full size), 1 failed (a write returned an error or
+    short length; the existing `OutputFault` follows), 2 aborted (the command was discarded by an input fault, epoch
+    change or shutdown before completing)
+  - bit 5 count valid; bits 6–15 the number of report calls that RETURNED (0–1023). Above 1023, bit 5 is clear and the
+    count is unknown. Calls that are still blocked or Pending are not counted.
+- A native call that never returns produces no record. Absence means unknown, not success.
+
+### `CaptureMiss`
+
+Emitted at most once per TapHoldChords **decision** request, when the controller declares that ACCEPTED request
+expired unclaimed. The request is identified by the gesture's original deadline D, not by `not_before`. Background
+leases, rejected requests and replaced requests never emit it.
+
+- `value` = the request sequence. Context = the request's epoch and the controller's applied frontier.
+- `extra` = [original D µs, readiness-sample time µs, sample revision]. Expiry is D + 10 ms.
+- `flags` = owner readiness bits from a **diagnostic snapshot**. The Actor copies the snapshot at existing observation
+  points, before and after each output step and at faults; it retains two and the controller uses the latest one taken
+  at or before D + 10 ms.
+  - The sample has its own time. It may be before D or, when the owner is blocked in a native call, well before.
+    **It is not a measurement of the state at D.**
+  - Bits:
+
+    | Bit | Meaning |
+    | --- | --- |
+    | 0 | revision pending (lighting not complete) |
+    | 1 | output command in flight |
+    | 2 | frame job in flight |
+    | 3 | required `device.status` reply awaited |
+    | 4 | status request being sent |
+    | 5 | clears pending |
+    | 6 | owner quarantine |
+    | 7 | event overflow |
+    | 8 | partial frame |
+    | 9 | input not continuous |
+    | 10 | an optional lighting reply is outstanding (does NOT block Ready today) |
+    | 11 | no exhausted read inside the ORIGINAL request bounds `[not_before, expires_at)` |
+    | 12 | epoch mismatch |
+    | 13 | UNKNOWN: no usable snapshot; the readiness bits are not known |
+    | 14 | the owner state lock was busy |
+    | 15 | the snapshot's identity (epoch) did not match the request |
+
+  - When bit 13 is set, a clear bit is NOT evidence that the condition was absent. D and the sequence stay known.
+
+### `DeviceReplyError`
+
+The device answered a Beckon command with an `error`, matched by RPC id (and method when supplied) to the command's
+ORIGINAL metadata.
+
+- `value` = the RPC id.
+- `flags`: bits 0–2 method (as `ActorWrite`), bit 3 required (`device.status`) vs optional (lighting), bit 4 the code
+  field is valid.
+- `extra` = [send-complete → original reply receipt µs, encoded error code, ORIGINAL revision].
+  - The interval can include scheduling, driver queues and read processing; it is not exact device response time.
+  - The code is taken only from an integer `error` or an integer `error.code`. It is zig-zag encoded so the sign is
+    reversible: 0→0, −1→1, 1→2, −2→3, and so on. Decode with `(v >> 1) ^ -(v & 1)`.
+  - A missing, non-integer or out-of-range code is `None` with bit 4 clear, never 0.
+- No message text, payload or unknown method name is ever recorded.
+- The existing behaviour is unchanged: an optional error still marks `output_failed`, and a required error still raises
+  `BadStatusReply`. This record precedes them.
+
 ## Future attended one-press proposal (not automatic authorization)
 
 1. Review/build the exact candidate and retain binary/source identities. Prepare
