@@ -116,6 +116,9 @@ pub trait DisplaySink {
         CaptureConsume::Rejected(CaptureReject::Unsupported)
     }
     fn release_capture(&mut self, _token: CaptureToken) {}
+    /// Bounded TapHoldChords lighting reservation `[start, end)`: during it a sink may defer ONLY non-urgent
+    /// periodic/plan output (never feedback changes, clears or faults). `None` lifts it. Default: no-op.
+    fn reserve_lighting(&mut self, _window: Option<(std::time::Instant, std::time::Instant)>) {}
     fn stop_transport(&mut self) {}
     /// Cached evidence only: no I/O, probing or timestamp refresh on a read.
     fn diagnostics(&self) -> DeviceObservation {
@@ -294,6 +297,20 @@ impl DisplaySet {
                 CaptureRequestOutcome::Rejected(CaptureReject::NotStarted),
                 |managed| managed.sink.request_capture(request),
             )
+    }
+
+    pub fn reserve_lighting(
+        &mut self,
+        device: &str,
+        window: Option<(std::time::Instant, std::time::Instant)>,
+    ) {
+        if let Some(managed) = self
+            .sinks
+            .iter_mut()
+            .find(|managed| managed.sink.id() == device)
+        {
+            managed.sink.reserve_lighting(window);
+        }
     }
 
     pub fn capture_evidence(&self, device: &str, id: CaptureId) -> Option<CaptureEvidence> {

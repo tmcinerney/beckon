@@ -92,6 +92,8 @@ pub enum Code {
     ExpiryTurn,
     ExpiryEpisode,
     ExpiryOwner,
+    /// TapHoldChords decision window ended without a valid covering proof: gesture cancelled, no output.
+    TimingCancel,
 }
 
 /// `frontier` is a batch frontier except at Actor/frontend original-record sites.

@@ -135,6 +135,10 @@ pub struct InputBatch {
     pub liveness: Option<(TransportEpoch, Instant)>,
     /// Original host receipt of every actionable decoded down in this batch.
     pub downs: DownReceipts,
+    /// AIDEV-NOTE: per-edge original host receipt, index-aligned with `events` (the completing read's
+    /// host time, NOT a hardware timestamp and NOT delivery time). `None` = unknown provenance; a timed
+    /// (TapHoldChords) decision must fail closed on it. Shorter than `events` = unknown for the tail.
+    pub key_receipts: Vec<Option<Instant>>,
     /// Same-lock owner status (epoch, persistent hard-fault generation, last coherent
     /// drain fence). None = unavailable/contended: grants nothing, renews nothing.
     pub owner: Option<OwnerStatus>,
@@ -173,6 +177,10 @@ impl DownReceipts {
 }
 
 impl InputBatch {
+    /// Original receipt of `events[index]`, if the adapter recorded one.
+    pub fn receipt(&self, index: usize) -> Option<Instant> {
+        self.key_receipts.get(index).copied().flatten()
+    }
     /// Legacy drain validation only; does not grant an actor capture lease.
     pub fn is_trusted_drain(&self, budget: InputPollBudget, now: Instant) -> bool {
         self.drained

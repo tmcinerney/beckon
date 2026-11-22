@@ -761,9 +761,18 @@ pub struct CreatorMicroDisplay {
     binding_sources: BTreeMap<String, String>,
     clear_pending: Vec<u8>,
     clear_pending_origin: Option<TransportEpoch>,
+    /// AIDEV-NOTE: bounded D-lite lighting reservation (enter-timing-forward). Only non-urgent output (periodic
+    /// refresh, source-plan frame changes with unchanged feedback) is deferred, and never longer than
+    /// `RESERVATION_MAX` in total, so chained gestures cannot starve lighting. Feedback changes are urgent.
+    reservation: Option<(Instant, Instant)>,
+    deferred_since: Option<Instant>,
+    last_feedback: Option<BTreeMap<Address, Treatment>>,
     observation: DeviceObservation,
     clock: Clock,
 }
+
+/// Longest total deferral of non-urgent lighting, across chained reservations ([D-20, D+10) = 30 ms).
+const RESERVATION_MAX: Duration = Duration::from_millis(30);
 
 impl Drop for CreatorMicroDisplay {
     fn drop(&mut self) {
@@ -795,6 +804,9 @@ impl CreatorMicroDisplay {
             binding_sources: BTreeMap::new(),
             clear_pending: Vec::new(),
             clear_pending_origin: None,
+            reservation: None,
+            deferred_since: None,
+            last_feedback: None,
             observation: DeviceObservation {
                 observation_supported: true,
                 ..Default::default()
@@ -1208,6 +1220,9 @@ impl DisplaySink for CreatorMicroDisplay {
             .as_ref()
             .and_then(|e| e.evidence(id, (self.clock)()))
     }
+    fn reserve_lighting(&mut self, window: Option<(Instant, Instant)>) {
+        self.reservation = window;
+    }
     fn release_capture(&mut self, token: CaptureToken) {
         if let Some(e) = &self.transport {
             e.release(token);
@@ -1387,6 +1402,8 @@ impl DisplaySink for CreatorMicroDisplay {
                                 if matches!(event, DeviceEvent::Key { pressed: true, .. }) {
                                     batch.downs.record(frame.observed_at);
                                 }
+                                batch.key_receipts.resize(batch.events.len(), None);
+                                batch.key_receipts.push(Some(frame.observed_at));
                                 batch.events.push(event);
                             } else {
                                 diag::current(Code::DecodeOverflow, 0, 0);
@@ -1565,6 +1582,24 @@ impl DisplaySink for CreatorMicroDisplay {
             .collect();
         if let Some(endpoint) = &self.transport {
             let frame = self.lighting(plan, feedback)?;
+            let now = (self.clock)();
+            let reserved = self
+                .reservation
+                .is_some_and(|(start, end)| start <= now && now < end);
+            let urgent = !self.clear_pending.is_empty()
+                || self.last_feedback.as_ref() != Some(feedback)
+                || frame.is_none();
+            if reserved && !urgent {
+                let since = *self.deferred_since.get_or_insert(now);
+                if now.saturating_duration_since(since) < RESERVATION_MAX {
+                    // Latest frame is recomputed from plan+feedback on the next publish: coalesced, no revision
+                    // bump, capture untouched until actually submitted.
+                    return Ok(PublishOutcome::Unchanged);
+                }
+            }
+            if !reserved {
+                self.deferred_since = None;
+            }
             let (outcome, accepted) = endpoint.submit(
                 self.transport_applied_epoch,
                 frame.clone(),
@@ -1577,6 +1612,7 @@ impl DisplaySink for CreatorMicroDisplay {
                 self.clear_pending.clear();
                 self.clear_pending_origin = None;
                 self.last_frame = frame;
+                self.last_feedback = Some(feedback.clone());
             }
             return Ok(outcome);
         }

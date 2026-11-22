@@ -110,7 +110,23 @@ impl DisplaySink for Script {
             .events
             .iter()
             .any(|e| matches!(e, DeviceEvent::Reset { .. }));
+        // A real owner records every edge's original receipt (enter-timing-forward); this script uses the
+        // scripted down receipt for downs and the poll instant for ups. Unscripted downs carry none.
+        let mut oldest = poll.downs.oldest;
+        let key_receipts = if poll.epoch_missing {
+            vec![]
+        } else {
+            poll.events
+                .iter()
+                .map(|e| match e {
+                    DeviceEvent::Key { pressed: true, .. } => oldest.take().or(poll.downs.newest),
+                    DeviceEvent::Key { pressed: false, .. } => Some(now),
+                    _ => None,
+                })
+                .collect()
+        };
         Ok(InputBatch {
+            key_receipts,
             continuity: poll.continuity.unwrap_or(if reset {
                 InputContinuity::Reset
             } else {
@@ -412,9 +428,11 @@ fn ordinary_gate_capture_starvation_scopes_cleanup_to_timed_controls_and_recaptu
         legacy_released, 1,
         "legacy stale-capture cleanup retained: {after:?}"
     );
+    // enter-timing-forward contract change (design §1.3): capture-history starvation with healthy liveness
+    // no longer cancels a pending TapHoldChords gesture; it stays pending and still cannot fire without proof.
     assert!(
-        rig.engine.next_hold_deadline("pad").is_none(),
-        "TapHoldChords cancelled, never fired"
+        rig.engine.tap_hold_pending("pad"),
+        "healthy TapHoldChords stays pending across non-decisional capture starvation"
     );
     assert!(
         !after
@@ -422,9 +440,26 @@ fn ordinary_gate_capture_starvation_scopes_cleanup_to_timed_controls_and_recaptu
             .any(|(c, _)| c.contains("code: 36, modifiers: 4")),
         "no hold chord"
     );
+    // Restored original intent ("never fired"): even past D (370) and D+10, a starved-then-unproven pending
+    // gesture never fires and is cancelled by its own decision window, not replayed.
+    for t in (140..=395).step_by(5) {
+        rig.turn(t);
+    }
+    assert!(
+        !rig.calls
+            .borrow()
+            .iter()
+            .any(|(c, _)| c.contains("code: 36")),
+        "TapHoldChords never fired without a covering proof: {:?}",
+        rig.calls.borrow()
+    );
+    assert!(
+        rig.engine.next_hold_deadline("pad").is_none() && !rig.engine.tap_hold_pending("pad"),
+        "decision window ended: TapHoldChords cancelled, never fired"
+    );
     // Genuine recapture restores timed trust; stale gesture is not replayed.
     rig.capture.set(true);
-    for t in (140..=200).step_by(5) {
+    for t in (400..=460).step_by(5) {
         rig.turn(t);
     }
     assert!(

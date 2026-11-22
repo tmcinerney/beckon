@@ -176,14 +176,18 @@ impl DisplaySink for Actor {
         // original receipts for every down. Epoch contention supplies neither.
         let epoch = self.transport_epoch();
         let mut downs = crate::display::DownReceipts::default();
+        let mut key_receipts = vec![];
         if epoch.is_some() {
             for event in &events {
                 if matches!(event, DeviceEvent::Key { pressed: true, .. }) {
                     downs.record(self.at.get());
                 }
+                // A real owner records every edge's original receipt (enter-timing-forward).
+                key_receipts.push(Some(self.at.get()));
             }
         }
         Ok(InputBatch {
+            key_receipts,
             events,
             drained: false,
             continuity: InputContinuity::Continuous,
@@ -408,7 +412,14 @@ fn daemon_turn_actor_barrier_release_runs_even_when_timer_emitter_unwinds() {
 
 #[test]
 fn daemon_turn_actor_barrier_claim_consume_advance_release_and_busy_never_falls_back() {
-    for (deny, silent) in [(false, false), (true, false), (false, true)] {
+    // `silent_hold`: the restored original intent. A silent owner (no capture evidence ever) must never fall back
+    // to receipt time for a HOLD: held through D and beyond, no down is posted and nothing is consumed.
+    for (deny, silent, silent_hold) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
         let cfg=DeviceConfig{id:"pad".into(),path:"pad.toml".into(),definition:toml::from_str("adapter='test'\n[keys.send]\nmembers=['pad:18']\naction='send'\n[actions.send]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['shift','enter']\nhold_ms=300").unwrap()};
         let start = Instant::now();
         let at = Rc::new(Cell::new(start));
@@ -426,8 +437,11 @@ fn daemon_turn_actor_barrier_claim_consume_advance_release_and_busy_never_falls_
         })]);
         let mut engine = Switches::new(std::slice::from_ref(&cfg), Poster(calls.clone())).unwrap();
         let mut turns = TurnController::new(&[cfg]);
-        let times = if silent {
+        let times = if silent && !silent_hold {
             vec![0, 5, 9]
+        } else if silent_hold {
+            // Down at 5, never released in this window; time runs well past D (305) and D+10.
+            (0..=8).chain((10..=400).step_by(5)).collect()
         } else {
             (0..=320).step_by(5).collect()
         };
@@ -447,7 +461,26 @@ fn daemon_turn_actor_barrier_claim_consume_advance_release_and_busy_never_falls_
             turns.request_captures(&mut engine, &mut displays, at.get());
         }
         let calls = calls.borrow();
-        if deny || silent {
+        if silent_hold {
+            assert!(
+                !calls.contains(&"down"),
+                "silent owner never authorizes a hold: {calls:?}"
+            );
+            assert!(
+                !calls.contains(&"consume") && !calls.contains(&"claim"),
+                "{calls:?}"
+            );
+            assert!(!engine.output_down());
+        } else if silent {
+            // enter-timing-forward contract change: a FRESH trusted pre-D tap (down 5ms, up 9ms, original
+            // receipts) posts Enter on release without any capture; it never claims/consumes.
+            assert_eq!(
+                calls.iter().filter(|c| **c == "down").count(),
+                1,
+                "{calls:?}"
+            );
+            assert!(!calls.contains(&"consume"));
+        } else if deny {
             assert!(!calls.contains(&"down"));
         } else {
             assert_eq!(calls.iter().filter(|call| **call == "down").count(), 1);

@@ -22,6 +22,22 @@ impl Emitter for Poster {
         Ok(())
     }
 }
+/// KeyPoster for the REAL `SystemEmitter`: records every attempted post; while `fail_up` is set, ups fail with
+/// an unknown (not proven-no-output) error, so the emitter keeps its cleanup claim (pulse-up debt).
+#[derive(Clone)]
+struct DebtPoster {
+    calls: Rc<RefCell<Vec<(Chord, bool)>>>,
+    fail_up: Rc<std::cell::Cell<bool>>,
+}
+impl crate::switches::KeyPoster for DebtPoster {
+    fn post(&mut self, chord: &Chord, down: bool) -> anyhow::Result<()> {
+        self.calls.borrow_mut().push((chord.clone(), down));
+        if !down && self.fail_up.get() {
+            anyhow::bail!("injected unknown pulse-up failure");
+        }
+        Ok(())
+    }
+}
 fn timed_config(two: bool) -> DeviceConfig {
     let mut config = device_config();
     let key = config.definition.keys.get_mut("key11").unwrap();
@@ -449,63 +465,77 @@ fn runtime_input_regression_actual_stale_epoch_batch_cannot_admit_ordinary_edges
 
 #[test]
 fn runtime_input_regression_timed_hold_during_refresh_still_requires_covered_capture() {
+    // enter-timing-forward contract change: the periodic refresh that used to overlap D (and invalidate the
+    // proof) is now deferred by the bounded [D-20, D+10) reservation and flushed afterwards. The hold fires
+    // exactly once, from a consumed covering proof, never from receipt time alone, never as a release tap.
     let start = Instant::now();
     let mut rig = rex_input_rig_with_config(start, timed_config(false));
     rig.start();
     let mut deadline = None;
-    let mut first_frame_reports = 0;
-    let mut refresh_seen = false;
-    for tick in 0..=600 {
+    let mut writes_at = vec![];
+    let mut fired_proof = None;
+    let mut last = rig.owner.snapshot().write_reports;
+    for tick in 0..=900 {
         if tick == 125 {
             rig.owner.push_key(16, true);
+        }
+        if tick == 700 {
+            rig.owner.push_key(16, false);
         }
         separated_tick(&mut rig, start, tick, 5);
         if deadline.is_none() && tick >= 125 {
             deadline = rig.engine.next_hold_deadline("creator-micro");
         }
-        if tick == 200 {
-            first_frame_reports = rig.owner.snapshot().write_reports;
+        let now = rig.owner.snapshot().write_reports;
+        if now != last {
+            writes_at.push(start + ms(tick));
+            last = now;
         }
-        if tick > 200 && rig.owner.snapshot().write_reports > first_frame_reports {
-            refresh_seen = true;
+        if deadline.is_some_and(|d| start + ms(tick) < d) {
+            assert_eq!(rig.downs(), 0, "nothing fires before D");
         }
-        if deadline.is_some_and(|at| start + ms(tick) >= at) {
-            assert!(
-                refresh_seen,
-                "real unchanged periodic output overlaps the hold deadline"
-            );
-            assert_eq!(
-                rig.downs(),
-                0,
-                "receipt time cannot fire a timed hold while its capture is unavailable"
-            );
-            let ready = rig
-                .turns
-                .requests
-                .get("creator-micro")
-                .and_then(|request| rig.displays.capture_evidence("creator-micro", request.id));
-            assert!(
-                ready.is_none(),
-                "this case actually lacks a covered Ready capture"
-            );
-            rig.owner.push_key(16, false);
-            for later in tick + 1..=tick + 40 {
-                separated_tick(&mut rig, start, later, 5);
-            }
-            assert_eq!(
-                rig.downs(),
-                0,
-                "release before the covering proof cancels, never a deferred tap/hold"
-            );
-            assert!(!rig.engine.output_down());
-            rig.owner.stop();
-            for _ in 0..20 {
-                rig.owner.step();
-            }
-            return;
+        // The turn that posted the pulse CONSUMED a capture: its original observation is recorded as the
+        // controller's timed history (only a Consumed outcome writes it) and must cover [D, D+10).
+        if fired_proof.is_none() && rig.downs() == 1 {
+            fired_proof = rig.turns.observed_at.get("creator-micro").copied();
         }
     }
-    panic!("a legitimately admitted timed press must establish its original deadline");
+    let d =
+        deadline.expect("a legitimately admitted timed press must establish its original deadline");
+    let proof = fired_proof.expect("hold pulse posted together with a consumed capture");
+    assert!(
+        proof >= d && proof < d + ms(10),
+        "consumed proof covers D within [D, D+10): proof={:?} d={:?}",
+        proof.duration_since(start),
+        d.duration_since(start)
+    );
+    let first_write_in_window = writes_at.iter().find(|at| **at >= d - ms(20) && **at < d);
+    assert!(
+        first_write_in_window.is_none(),
+        "no NEW refresh write starts inside [D-20, D): {writes_at:?}"
+    );
+    assert!(
+        writes_at.iter().any(|at| *at >= d + ms(10)),
+        "deferred refresh is flushed after the window"
+    );
+    assert_eq!(
+        rig.downs(),
+        1,
+        "exactly one hold pulse from a consumed covering proof"
+    );
+    assert!(
+        rig.calls
+            .borrow()
+            .iter()
+            .all(|(c, _)| format!("{c:?}").contains("modifiers: 4")),
+        "only the hold chord, never a release tap: {:?}",
+        rig.calls.borrow()
+    );
+    assert!(!rig.engine.output_down());
+    rig.owner.stop();
+    for _ in 0..20 {
+        rig.owner.step();
+    }
 }
 
 #[test]
@@ -2538,4 +2568,1306 @@ fn expiry_timing_recovery_and_disabled_emit_nothing_and_never_change_behaviour()
         HOLD2_UP,
     );
     assert_eq!(off.posts, [(5, true), (1136, false)]);
+}
+
+// AIDEV-NOTE: Enter timed-cancellation reproduction (reports/enter-timed-cancellation-reproduction.md).
+// TEST ONLY. Live PID83928: every AG18 down ControllerAccepted (two_chord, not ambiguous), CaptureExpired
+// ~15ms later, no post. This drives the real Actor/frontend/controller/Switches in the State turn order
+// (service -> publish_feedback -> request_captures) with the live Enter action on rex/18 and its cues.
+fn enter_config(pending_cue: bool) -> DeviceConfig {
+    let mut config = device_config();
+    config.definition.keys.insert(
+        "send-or-newline".into(),
+        crate::device::Key {
+            members: vec!["creator-micro:rex/18".to_string().try_into().unwrap()],
+            binding: None,
+            action: Some("send-or-newline".into()),
+            effects: pending_cue.then(|| "enter-cue".into()),
+        },
+    );
+    config.definition.actions.insert(
+        "send-or-newline".into(),
+        Action::TapHoldChords {
+            tap_keys: vec!["enter".into()],
+            hold_keys: vec!["cmd".into(), "enter".into()],
+            hold_ms: 300,
+        },
+    );
+    let t = |c: &str, b: f32| crate::device::Treatment {
+        color: c.parse().unwrap(),
+        brightness: b,
+        motion: crate::render::Motion::Steady,
+    };
+    config.definition.effects.insert(
+        "enter-cue".into(),
+        crate::device::Effects {
+            pending: Some(t("#FFFFFF", 0.12)),
+            hold_fired: Some(t("#3388FF", 0.45)),
+            error: Some(crate::device::TimedTreatment {
+                treatment: t("#FFB000", 0.5),
+                duration_ms: 650,
+            }),
+            ..Default::default()
+        },
+    );
+    let bindings: Vec<String> = config
+        .definition
+        .keys
+        .values()
+        .filter_map(|k| k.binding.clone())
+        .collect();
+    config.validate(&bindings).unwrap();
+    config
+}
+
+#[derive(Debug, Default, Clone)]
+struct EnterRun {
+    posts: Vec<(u64, String, bool)>,
+    capture_expired: usize,
+    capture_requests: usize,
+    ready_seen_while_pending: usize,
+    write_reports_during_press: usize,
+    quarantined_after_down: Option<u64>,
+    /// Actor-side Ready blockers observed (count of owner steps) between the down and the first expiry.
+    blockers: std::collections::BTreeMap<&'static str, usize>,
+    /// Enter key cue transitions seen after main turns (idle/white/blue/amber).
+    cues: Vec<&'static str>,
+    /// Typed TapHoldChords decision-window cancels emitted during the run.
+    timing_cancels: usize,
+}
+
+/// Press AG18 at 1000ms for `held` ms; owner steps every 1ms, main every 5ms (State order); optional LED write
+/// latency (`write_ack_ms`): each LED output report stays Pending for that long, as a slow native write would.
+fn enter_run(pending_cue: bool, held: u64, write_ack_ms: u64) -> EnterRun {
+    enter_run_with(pending_cue, held, write_ack_ms, None)
+}
+fn enter_run_with(
+    pending_cue: bool,
+    held: u64,
+    write_ack_ms: u64,
+    refresh_ms: Option<i64>,
+) -> EnterRun {
+    enter_run_scripted(
+        pending_cue,
+        Some(held),
+        write_ack_ms,
+        refresh_ms,
+        &|_, _| {},
+        &|_| false,
+    )
+}
+/// `held = None`: the script pushes the up itself. `script(rel_ms, rig)` runs before the owner step;
+/// `skip_main(rel_ms)` suppresses main turns (a stalled main while the Actor keeps reading).
+fn enter_run_scripted(
+    pending_cue: bool,
+    held: Option<u64>,
+    write_ack_ms: u64,
+    refresh_ms: Option<i64>,
+    script: &dyn Fn(u64, &mut Rig),
+    skip_main: &dyn Fn(u64) -> bool,
+) -> EnterRun {
+    let held_ms = held.unwrap_or(700);
+    let start = Instant::now();
+    let mut config = enter_config(pending_cue);
+    if let Some(r) = refresh_ms {
+        config
+            .definition
+            .options
+            .insert("refresh_ms".into(), toml::Value::Integer(r));
+    }
+    let mut rig = rex_input_rig_with_config(start, config);
+    rig.start();
+    for tick in 0..1000 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    let mut run = EnterRun::default();
+    let writes_before = rig.owner.snapshot().write_reports;
+    let mut gate_until = None;
+    let capture = diag::Capture::start();
+    rig.owner.push_key(18, true);
+    let enter: crate::device::Address = "creator-micro:rex/18".to_string().try_into().unwrap();
+    for tick in 1000..=1000 + held_ms + 400 {
+        if held.is_some_and(|h| tick == 1000 + h) {
+            rig.owner.push_key(18, false);
+        }
+        rig.clock.set(start + ms(tick));
+        let writes = rig.owner.snapshot().write_reports;
+        if write_ack_ms > 0
+            && gate_until.is_none()
+            && writes > writes_before
+            && tick < 1000 + held_ms
+        {
+            gate_until = Some(tick + write_ack_ms);
+        }
+        rig.owner
+            .set_gate(Gate::Write, gate_until.is_some_and(|until| tick < until));
+        // Script last so its gates/injections win over the default write-latency model.
+        script(tick - 1000, &mut rig);
+        rig.owner.step();
+        if run.capture_expired == 0
+            && tick >= 1000
+            && rig.turns.requests.contains_key("creator-micro")
+        {
+            for blocker in rig.owner.ready_blockers() {
+                *run.blockers.entry(blocker).or_default() += 1;
+            }
+        }
+        if tick.is_multiple_of(5) && !skip_main(tick - 1000) {
+            let had = rig.turns.requests.get("creator-micro").copied();
+            rig.main();
+            let cue = match rig.engine.treatments().get(&enter).map(|t| t.color) {
+                None => "idle",
+                Some(c) if c == "#FFFFFF".parse().unwrap() => "white",
+                Some(c) if c == "#3388FF".parse().unwrap() => "blue",
+                Some(c) if c == "#FFB000".parse().unwrap() => "amber",
+                Some(_) => "other",
+            };
+            if run.cues.last() != Some(&cue) {
+                run.cues.push(cue);
+            }
+            let recs = capture.records();
+            run.capture_expired += recs
+                .iter()
+                .filter(|r| r.code == Code::CaptureExpired)
+                .count();
+            run.timing_cancels += recs.iter().filter(|r| r.code == Code::TimingCancel).count();
+            if rig
+                .turns
+                .requests
+                .get("creator-micro")
+                .is_some_and(|r| Some(*r) != had)
+            {
+                run.capture_requests += 1;
+            }
+            if let Some(r) = rig.turns.requests.get("creator-micro")
+                && rig
+                    .displays
+                    .capture_evidence("creator-micro", r.id)
+                    .is_some()
+            {
+                run.ready_seen_while_pending += 1;
+            }
+            if run.quarantined_after_down.is_none()
+                && tick > 1000
+                && rig.engine.next_hold_deadline("creator-micro").is_none()
+                && tick < 1000 + held_ms
+            {
+                run.quarantined_after_down = Some(tick - 1000);
+            }
+        }
+        for (chord, down) in rig.calls.borrow().iter().skip(run.posts.len()) {
+            run.posts.push((tick - 1000, format!("{chord:?}"), *down));
+        }
+    }
+    run.write_reports_during_press = rig.owner.snapshot().write_reports - writes_before;
+    drop(capture);
+    stop_owner(&mut rig);
+    run
+}
+
+const ENTER: &str = "code: 36, modifiers: 0";
+const CMD_ENTER: &str = "code: 36, modifiers: 8";
+
+fn posted(run: &EnterRun, chord: &str) -> Vec<bool> {
+    run.posts
+        .iter()
+        .filter(|(_, c, _)| c.contains(chord))
+        .map(|(_, _, d)| *d)
+        .collect()
+}
+
+// Formerly intentional RED (live PID83928 repro); GREEN after enter-timing-forward. Two INDEPENDENT tests so a
+// tap failure cannot mask the hold result. Pending white cue + template 400ms periodic refresh, real Actor.
+#[test]
+fn enter_timed_red_tap_127ms_posts_enter_on_release() {
+    let run = enter_run(true, 127, 0);
+    println!("[enter-red tap] {run:?}");
+    assert_eq!(posted(&run, ENTER), [true, false], "{run:?}");
+    assert!(posted(&run, CMD_ENTER).is_empty(), "{run:?}");
+    assert!(
+        run.posts.iter().all(|(at, _, _)| *at >= 127),
+        "tap posts at/after release: {run:?}"
+    );
+    assert_eq!(
+        run.cues,
+        ["idle", "white", "idle"],
+        "idle before delivery, white pending, idle: {run:?}"
+    );
+}
+
+#[test]
+fn enter_timed_red_hold_1000ms_posts_cmd_enter_once() {
+    let run = enter_run(true, 1000, 0);
+    println!("[enter-red hold] {run:?}");
+    assert_eq!(posted(&run, CMD_ENTER), [true, false], "{run:?}");
+    assert!(
+        run.posts[0].0 >= 300 && run.posts[0].0 < 320,
+        "fires in [D, D+10] window + turn: {run:?}"
+    );
+    assert_eq!(
+        run.cues,
+        ["idle", "white", "blue", "idle"],
+        "white pending, blue hold-fired, idle: {run:?}"
+    );
+    assert!(
+        posted(&run, ENTER).is_empty(),
+        "no Enter on release after a hold: {run:?}"
+    );
+}
+
+// Control (green): the SAME real path with no pending cue and no periodic LED refresh in the press window
+// posts tap Enter on release and hold Cmd+Enter once at >=300ms. Proves the timed gesture itself is sound and
+// that LED output in flight is what blocks capture Ready.
+#[test]
+fn enter_timed_control_without_led_output_posts_tap_and_hold() {
+    let tap = enter_run_with(false, 127, 0, Some(60_000));
+    assert_eq!(posted(&tap, ENTER), [true, false], "{tap:?}");
+    assert_eq!(tap.capture_expired, 0);
+    let hold = enter_run_with(false, 1000, 0, Some(60_000));
+    assert_eq!(posted(&hold, CMD_ENTER), [true, false], "{hold:?}");
+    assert!(posted(&hold, ENTER).is_empty(), "{hold:?}");
+    assert!(
+        hold.posts[0].0 >= 300,
+        "hold fires at/after 300ms: {hold:?}"
+    );
+}
+
+// Gate: a periodic refresh due inside [D-20, D+10) must not invalidate the decision proof. The fixture
+// shifts the press so the template 400ms refresh lands near D for a range of phases.
+#[test]
+fn enter_timed_hold_survives_periodic_refresh_near_deadline_all_phases() {
+    let mut failures = vec![];
+    // Dense sweep: refresh writes land everywhere from well before D-20 through D+10 (e.g. 280 -> +302).
+    for refresh in (250i64..=300).chain([400]) {
+        let run = enter_run_with(true, 1000, 0, Some(refresh));
+        if posted(&run, CMD_ENTER) != [true, false] || !posted(&run, ENTER).is_empty() {
+            failures.push((refresh, run.posts.clone(), run.cues.clone()));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "refresh near D broke the hold: {failures:?}"
+    );
+}
+
+// Gate (bounded D-lite): the periodic refresh comes due just before D and its native write is SLOW (blocked
+// across D). Without a reservation the refresh bumps the revision, discards the capture and keeps output in
+// flight through [D, D+10): the hold fails closed. With the reservation it is deferred and flushed after.
+#[test]
+fn enter_timed_slow_refresh_write_across_deadline_is_deferred_by_reservation() {
+    let gate =
+        |rel: u64, rig: &mut Rig| rig.owner.set_gate(Gate::Write, (285..=318).contains(&rel));
+    let run = enter_run_scripted(true, Some(1000), 0, Some(290), &gate, &|_| false);
+    println!("[slow-refresh] {run:?}");
+    assert_eq!(posted(&run, CMD_ENTER), [true, false], "{run:?}");
+    assert!(posted(&run, ENTER).is_empty(), "{run:?}");
+}
+
+// ---- enter-timing-forward negative/boundary gates (real Actor + frontend + controller) ----
+// Measured fixture offsets: the down's original receipt is rel 1 (D = rel 301); an up pushed at rel N is
+// received at rel N. So `held` 300 = a 299 ms gesture, 301 = exactly 300 ms (tie), 302 = 301 ms.
+#[test]
+fn enter_timed_gate_299_300_301_and_tie() {
+    let tap = enter_run(true, 300, 0);
+    assert_eq!(
+        posted(&tap, ENTER),
+        [true, false],
+        "299ms is a tap: {tap:?}"
+    );
+    assert!(posted(&tap, CMD_ENTER).is_empty(), "{tap:?}");
+    let tie = enter_run(true, 301, 0);
+    assert!(
+        tie.posts.is_empty(),
+        "300ms up processed before the D proof: no output, no retro hold: {tie:?}"
+    );
+    assert_eq!(tie.cues, ["idle", "white", "idle"], "{tie:?}");
+    let hold = enter_run(true, 302, 0);
+    assert_eq!(
+        posted(&hold, CMD_ENTER),
+        [true, false],
+        "301ms is a hold: {hold:?}"
+    );
+    assert!(
+        posted(&hold, ENTER).is_empty(),
+        "no release Enter after a hold: {hold:?}"
+    );
+}
+
+#[test]
+fn enter_timed_gate_fresh_pre_deadline_up_delivered_after_deadline_taps() {
+    // Main stalls over D..D+10 while the Actor keeps reading; the up (receipt rel 290 < D) is delivered at rel
+    // 320 with fresh original metadata. It classifies as a tap, never buried by the D+10 cancel.
+    let run = enter_run_scripted(true, Some(290), 0, None, &|_, _| {}, &|rel| {
+        (286..320).contains(&rel)
+    });
+    assert_eq!(posted(&run, ENTER), [true, false], "{run:?}");
+    assert!(posted(&run, CMD_ENTER).is_empty(), "{run:?}");
+    assert!(run.posts.iter().all(|(at, _, _)| *at >= 320), "{run:?}");
+}
+
+#[test]
+fn enter_timed_gate_stale_pre_deadline_up_fails_closed() {
+    // Same, but delivery is well over 50 ms after the original up receipt (exactly 50 ms is still fresh):
+    // stale provenance never classifies.
+    let run = enter_run_scripted(true, Some(290), 0, None, &|_, _| {}, &|rel| {
+        (286..370).contains(&rel)
+    });
+    assert!(run.posts.is_empty(), "stale up: no tap, no hold: {run:?}");
+    assert_eq!(run.cues.last(), Some(&"idle"), "{run:?}");
+}
+
+#[test]
+fn enter_timed_gate_real_faults_cancel_without_replay_and_clear_cue() {
+    // Real causes during the pending hold cancel it (no tap, no hold, no replay) and clear the white cue.
+    for (cause, at) in [
+        ("selector", 150u64),
+        ("selector", 295),
+        ("loss", 150),
+        ("loss", 299),
+        ("overflow", 200),
+        ("partial", 200),
+        ("silence", 150),
+    ] {
+        let injected = std::cell::Cell::new(false);
+        let inject = |rel: u64, rig: &mut Rig| {
+            if rel == at && !injected.replace(true) {
+                match cause {
+                    "selector" => rig.owner.push_selector(1, 2),
+                    "loss" => rig.owner.fail_read(),
+                    "overflow" => {
+                        for _ in 0..300 {
+                            rig.owner.push_rpc(serde_json::json!({"m":"unrelated"}));
+                        }
+                    }
+                    "partial" => {
+                        // A truncated RPC chunk: a partial frame left buffered.
+                        let mut report = vec![0; 64];
+                        report[..3].copy_from_slice(&[6, 2, 10]);
+                        report[3..13].copy_from_slice(b"{\"m\":\"v.oa");
+                        rig.owner.push_raw(report);
+                    }
+                    _ => {}
+                }
+            }
+            if cause == "silence" {
+                rig.owner.set_gate(Gate::Read, (at..at + 80).contains(&rel));
+            }
+        };
+        let run = enter_run_scripted(true, Some(1000), 0, None, &inject, &|_| false);
+        assert!(
+            run.posts.is_empty(),
+            "{cause}@{at}: cancel, never fire or replay: {run:?}"
+        );
+        assert_eq!(
+            run.cues.last(),
+            Some(&"idle"),
+            "{cause}@{at}: cue cleared: {run:?}"
+        );
+        assert!(!run.cues.contains(&"blue"), "{cause}@{at}: {run:?}");
+    }
+}
+
+#[test]
+fn enter_timed_gate_blocked_or_failed_output_and_reservation_expiry() {
+    // A write blocked across the whole window (urgent white cue still in flight) means no proof: one typed
+    // TimingCancel at D+10, no output, no extension, and lighting flushes once the reservation ends.
+    // (a) A write blocked long enough to silence the Actor (>50 ms) is a real cause: silence watchdog cancel.
+    let run = enter_run_scripted(
+        true,
+        Some(1000),
+        0,
+        None,
+        &|rel, rig: &mut Rig| rig.owner.set_gate(Gate::Write, rel < 330),
+        &|_| false,
+    );
+    assert!(run.posts.is_empty(), "{run:?}");
+    assert_eq!(run.cues.last(), Some(&"idle"), "{run:?}");
+    // (b) A refresh write that STARTED before the reservation (rel ~272) and stays blocked across [D, D+10)
+    // while liveness stays fresh (<50 ms): no covering proof, so exactly one typed TimingCancel at D+10, no
+    // extension, no output; lighting flushes after the window.
+    let sweep: Vec<_> = (270u64..=280)
+        .map(|from| {
+            let gate = move |rel: u64, rig: &mut Rig| {
+                rig.owner
+                    .set_gate(Gate::Write, (from..from + 44).contains(&rel))
+            };
+            (
+                from,
+                enter_run_scripted(true, Some(1000), 0, Some(250), &gate, &|_| false),
+            )
+        })
+        .collect();
+    let windowed: Vec<_> = sweep
+        .iter()
+        .filter(|(_, run)| run.timing_cancels > 0)
+        .collect();
+    assert_eq!(
+        windowed.len(),
+        sweep.len(),
+        "every phase exercises the decision-window cancel: {sweep:?}"
+    );
+    for (from, run) in &windowed {
+        assert!(run.posts.is_empty(), "@{from}: {run:?}");
+        assert_eq!(run.timing_cancels, 1, "@{from}: exactly one: {run:?}");
+        assert_eq!(run.cues.last(), Some(&"idle"), "@{from}: {run:?}");
+    }
+    for (from, run) in &sweep {
+        assert!(
+            posted(run, ENTER).is_empty(),
+            "@{from}: never a retro tap: {run:?}"
+        );
+        assert!(
+            posted(run, CMD_ENTER).len() <= 2,
+            "@{from}: at most one hold: {run:?}"
+        );
+    }
+}
+
+#[test]
+fn enter_timed_gate_one_shot_duplicates_and_rearm() {
+    // Duplicate down edges while pending and a duplicate up after release are idempotent; one output each.
+    let dup = |rel: u64, rig: &mut Rig| match rel {
+        50 | 120 => rig.owner.push_key(18, true),
+        700 | 710 => rig.owner.push_key(18, false),
+        _ => {}
+    };
+    let run = enter_run_scripted(true, None, 0, None, &dup, &|_| false);
+    assert_eq!(posted(&run, CMD_ENTER), [true, false], "{run:?}");
+    assert!(posted(&run, ENTER).is_empty(), "{run:?}");
+    // Back-to-back: a tap, then a hold on a fresh press, each exactly once.
+    let seq = |rel: u64, rig: &mut Rig| match rel {
+        100 => rig.owner.push_key(18, false),
+        200 => rig.owner.push_key(18, true),
+        800 => rig.owner.push_key(18, false),
+        _ => {}
+    };
+    let run = enter_run_scripted(true, None, 0, None, &seq, &|_| false);
+    assert_eq!(posted(&run, ENTER), [true, false], "{run:?}");
+    assert_eq!(posted(&run, CMD_ENTER), [true, false], "{run:?}");
+}
+
+#[test]
+fn enter_timed_gate_repeated_refresh_and_multiple_reservations_never_starve() {
+    // Five back-to-back holds with a 30 ms refresh: every hold fires once; lighting writes keep flowing.
+    let mut holds = 0;
+    for refresh in [30i64, 60] {
+        let run = enter_run_with(true, 1000, 0, Some(refresh));
+        holds += usize::from(posted(&run, CMD_ENTER) == [true, false]);
+        assert!(
+            run.write_reports_during_press > 1000 / refresh as usize / 2,
+            "refresh not starved: {run:?}"
+        );
+    }
+    assert_eq!(holds, 2);
+}
+
+#[test]
+fn enter_timed_gate_coalesced_down_up_in_one_read_fails_closed_then_rearms() {
+    // Down and up of the same control in one batch: same-batch ambiguity is kept (no ordered metadata proves
+    // otherwise). No tap, no hold; a later fresh press still works.
+    let script = |rel: u64, rig: &mut Rig| match rel {
+        0 => rig.owner.push_key(18, false),
+        200 => rig.owner.push_key(18, true),
+        320 => rig.owner.push_key(18, false),
+        _ => {}
+    };
+    let run = enter_run_scripted(true, None, 0, None, &script, &|_| false);
+    assert!(
+        run.posts.iter().all(|(at, _, _)| *at >= 320),
+        "coalesced edge posts nothing: {run:?}"
+    );
+    assert!(posted(&run, CMD_ENTER).is_empty(), "{run:?}");
+    assert_eq!(
+        posted(&run, ENTER),
+        [true, false],
+        "fresh press after the coalesced one taps: {run:?}"
+    );
+}
+
+// ---- enter-timing-forward review fixes (reports/enter-timing-forward-code-review.md) ----
+
+/// Two independent TapHoldChords controls on one Rex device: rex/18 (Enter / Cmd+Enter) and rex/12 (Tab / Cmd+Tab).
+fn two_timed_config() -> DeviceConfig {
+    let mut config = enter_config(true);
+    config.definition.keys.insert(
+        "tab-or-switch".into(),
+        crate::device::Key {
+            members: vec!["creator-micro:rex/12".to_string().try_into().unwrap()],
+            binding: None,
+            action: Some("tab-or-switch".into()),
+            effects: Some("enter-cue".into()),
+        },
+    );
+    config.definition.actions.insert(
+        "tab-or-switch".into(),
+        Action::TapHoldChords {
+            tap_keys: vec!["tab".into()],
+            hold_keys: vec!["cmd".into(), "tab".into()],
+            hold_ms: 300,
+        },
+    );
+    let bindings: Vec<String> = config
+        .definition
+        .keys
+        .values()
+        .filter_map(|k| k.binding.clone())
+        .collect();
+    config.validate(&bindings).unwrap();
+    config
+}
+const TAB: &str = "code: 48, modifiers: 0";
+const CMD_TAB: &str = "code: 48, modifiers: 8";
+
+/// Warm real Actor rig (1000 separated ticks) returning (rig, start); press time is start+1000.
+fn warm_enter_rig(config: DeviceConfig) -> (Rig, Instant) {
+    let start = Instant::now();
+    let mut rig = rex_input_rig_with_config(start, config);
+    rig.start();
+    for tick in 0..1000 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    (rig, start)
+}
+fn chord_posts(rig: &Rig, chord: &str) -> Vec<bool> {
+    rig.calls
+        .borrow()
+        .iter()
+        .filter(|(c, _)| format!("{c:?}").contains(chord))
+        .map(|(_, d)| *d)
+        .collect()
+}
+fn enter_addr() -> crate::device::Address {
+    "creator-micro:rex/18".to_string().try_into().unwrap()
+}
+
+// Review defect 1 RED. A partial frame is exposed by one owner drain (hard generation advances, NO Reset) and
+// completed by the NEXT owner drain, both between main turns. Main's next poll is nonpartial/Continuous/fresh
+// with an unchanged epoch, but a changed hard generation. A pending Enter must be invalidated: no tap, no hold,
+// no replay, white cleared; a fresh subsequent press works.
+#[test]
+fn enter_review_fix1_resolved_partial_hard_fault_cancels_pending_enter() {
+    for (case, release_rel) in [("release-before-D", 150u64), ("held-through-D", 700)] {
+        let (mut rig, start) = warm_enter_rig(enter_config(true));
+        let press = 1000;
+        rig.owner.push_key(18, true);
+        for tick in press..=press + 102 {
+            separated_tick(&mut rig, start, tick, 5);
+        }
+        assert!(
+            rig.engine.tap_hold_pending("creator-micro"),
+            "{case}: pending"
+        );
+        // Main at 1105 consumes/releases the outstanding lease. Between that and the next main turn (1110) the
+        // owner runs two drains: one exposes a partial and yields Pending (hard generation +1, no Reset), the next
+        // completes it. Main's 1110 poll is therefore nonpartial with fresh liveness and unchanged epoch.
+        for t in press + 103..=press + 105 {
+            separated_tick(&mut rig, start, t, 5);
+        }
+        let before = hard_generation(&rig);
+        rig.owner.push_raw(rpc_chunk(r#"{"m":"#));
+        rig.owner.set_gate(Gate::Read, true);
+        let mut exposed_at = None;
+        for t in press + 106..press + 110 {
+            rig.clock.set(start + ms(t));
+            rig.owner.step();
+            if exposed_at.is_none() && hard_generation(&rig) != before {
+                exposed_at = Some(t);
+                rig.owner.set_gate(Gate::Read, false);
+                rig.owner.push_raw(rpc_chunk(r#""unrelated"}"#));
+            }
+        }
+        assert!(
+            exposed_at.is_some_and(|t| t < press + 109),
+            "{case}: exposed then completed before main"
+        );
+        assert_eq!(
+            hard_generation(&rig),
+            before + 1,
+            "{case}: one hard advance, resolved (before={before})"
+        );
+        // The poll main will see is nonpartial, Continuous, unquarantined (no Reset): only the generation changed.
+        let blockers = rig.owner.ready_blockers();
+        assert!(
+            !blockers.contains(&"actor_quarantined") && !blockers.contains(&"overflow"),
+            "{case}: no Reset/overflow: {blockers:?}"
+        );
+        let tick = press + 109;
+        let mut ready_poll_seen = false;
+        for t in tick + 2..=press + release_rel + 400 {
+            if t == press + release_rel {
+                rig.owner.push_key(18, false);
+            }
+            rig.clock.set(start + ms(t));
+            rig.owner.step();
+            if t.is_multiple_of(5) {
+                rig.main();
+                if !ready_poll_seen {
+                    ready_poll_seen = true;
+                    assert!(
+                        rig.turns.live.contains_key("creator-micro"),
+                        "{case}: liveness fresh at the controller poll"
+                    );
+                    assert!(
+                        !rig.engine.tap_hold_pending("creator-micro"),
+                        "{case}: first main poll after the resolved hard partial invalidates pending"
+                    );
+                    assert!(
+                        !rig.engine.treatments().contains_key(&enter_addr()),
+                        "{case}: white cleared"
+                    );
+                }
+            }
+        }
+        assert!(
+            rig.calls.borrow().is_empty(),
+            "{case}: no tap/hold/replay: {:?}",
+            rig.calls.borrow()
+        );
+        // Fresh subsequent press works.
+        let base = press + release_rel + 401;
+        rig.owner.push_key(18, true);
+        for t in base..base + 100 {
+            if t == base + 80 {
+                rig.owner.push_key(18, false);
+            }
+            separated_tick(&mut rig, start, t, 5);
+        }
+        assert_eq!(
+            chord_posts(&rig, ENTER),
+            [true, false],
+            "{case}: fresh press taps"
+        );
+        stop_owner(&mut rig);
+    }
+}
+
+// Control (unchanged policy): a fragment exposed and completed within ONE owner drain is never hard; the
+// pending Enter survives and taps.
+#[test]
+fn enter_review_fix1_same_drain_completed_fragment_is_not_hard() {
+    let (mut rig, start) = warm_enter_rig(enter_config(true));
+    rig.owner.push_key(18, true);
+    for tick in 1000..1100 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    let before = hard_generation(&rig);
+    rig.clock.set(start + ms(1101));
+    rig.owner.push_raw(rpc_chunk(r#"{"m":"#));
+    rig.owner.push_raw(rpc_chunk(r#""unrelated"}"#));
+    rig.owner.step();
+    assert_eq!(hard_generation(&rig), before);
+    for t in 1102..1400 {
+        if t == 1150 {
+            rig.owner.push_key(18, false);
+        }
+        separated_tick(&mut rig, start, t, 5);
+    }
+    assert_eq!(
+        chord_posts(&rig, ENTER),
+        [true, false],
+        "{:?}",
+        rig.calls.borrow()
+    );
+    stop_owner(&mut rig);
+}
+
+// Review defect 2 RED. A (rex/18) starts at 0 and its decision window fails (B's urgent cue write is blocked
+// across [D_A, D_A+10), so no proof covers it); B (rex/12) starts at 285 (D_B ~ 585). A's timeout must not cancel B: B's short release taps, and
+// separately B held through D_B consumes its own covering proof.
+#[test]
+fn enter_review_fix2_timeout_is_per_control_not_device_wide() {
+    for (case, b_release) in [("b-tap", 400u64), ("b-hold", 900)] {
+        let (mut rig, start) = warm_enter_rig(two_timed_config());
+        let p = 1000;
+        rig.owner.push_key(18, true);
+        for t in p..=p + 1100 {
+            rig.clock.set(start + ms(t));
+            let rel = t - p;
+            // B's press makes its white cue an URGENT write at ~D_A-15; that write is blocked across
+            // [D_A, D_A+10), so A has no covering proof (A times out). B's own D is ~585.
+            if rel == 285 {
+                rig.owner.push_key(12, true);
+            }
+            if rel == b_release {
+                rig.owner.push_key(12, false);
+            }
+            if rel == 1000 {
+                rig.owner.push_key(18, false);
+            }
+            rig.owner.set_gate(Gate::Write, (286..=320).contains(&rel));
+            rig.owner.step();
+            if t.is_multiple_of(5) {
+                rig.main();
+            }
+        }
+        assert!(
+            chord_posts(&rig, ENTER).is_empty() && chord_posts(&rig, CMD_ENTER).is_empty(),
+            "{case}: A failed closed: {:?}",
+            rig.calls.borrow()
+        );
+        if case == "b-tap" {
+            assert_eq!(
+                chord_posts(&rig, TAB),
+                [true, false],
+                "{case}: B taps: {:?}",
+                rig.calls.borrow()
+            );
+            assert!(chord_posts(&rig, CMD_TAB).is_empty(), "{case}");
+        } else {
+            assert_eq!(
+                chord_posts(&rig, CMD_TAB),
+                [true, false],
+                "{case}: B holds once: {:?}",
+                rig.calls.borrow()
+            );
+            assert!(chord_posts(&rig, TAB).is_empty(), "{case}");
+        }
+        stop_owner(&mut rig);
+    }
+}
+
+// Review defect 2, batched UPS: the downs (rel 0 / 40) are delivered in separate polls; only the two ups (rel 100
+// / 120) arrive in one batch during the 95..125 main stall. Different starts, each control taps once.
+#[test]
+fn enter_review_fix2_batched_edges_with_different_starts_stay_independent() {
+    let (mut rig, start) = warm_enter_rig(two_timed_config());
+    let p = 1000;
+    rig.owner.push_key(18, true);
+    for t in p..=p + 700 {
+        rig.clock.set(start + ms(t));
+        let rel = t - p;
+        if rel == 40 {
+            rig.owner.push_key(12, true);
+        }
+        if rel == 100 {
+            rig.owner.push_key(18, false);
+        }
+        if rel == 120 {
+            rig.owner.push_key(12, false);
+        }
+        rig.owner.step();
+        // Main stalled 95..125: both ups arrive in one batch (receipts stay fresh, < 50 ms).
+        if t.is_multiple_of(5) && !(95..125).contains(&rel) {
+            rig.main();
+        }
+    }
+    assert_eq!(
+        chord_posts(&rig, ENTER),
+        [true, false],
+        "{:?}",
+        rig.calls.borrow()
+    );
+    assert_eq!(
+        chord_posts(&rig, TAB),
+        [true, false],
+        "{:?}",
+        rig.calls.borrow()
+    );
+    stop_owner(&mut rig);
+}
+
+// True four-edge single batch (A down, B down, A up, B up all in one poll): same-control down+up coalescing is
+// ambiguous and pinned to existing policy: no output from either control, then fresh presses rearm and tap.
+#[test]
+fn enter_review_fix2_four_edges_in_one_batch_are_ambiguous_then_rearm() {
+    let (mut rig, start) = warm_enter_rig(two_timed_config());
+    let p = 1000;
+    for t in p..=p + 400 {
+        rig.clock.set(start + ms(t));
+        match t - p {
+            1 => rig.owner.push_key(18, true),
+            3 => rig.owner.push_key(12, true),
+            20 => rig.owner.push_key(18, false),
+            22 => rig.owner.push_key(12, false),
+            200 => rig.owner.push_key(18, true),
+            260 => rig.owner.push_key(18, false),
+            270 => rig.owner.push_key(12, true),
+            330 => rig.owner.push_key(12, false),
+            _ => {}
+        }
+        rig.owner.step();
+        // Main stalled from rel 0 to 30: all four edges arrive in the rel-30 poll.
+        if t.is_multiple_of(5) && !(0..30).contains(&(t - p)) {
+            rig.main();
+        }
+        if t - p == 30 {
+            assert!(
+                rig.calls.borrow().is_empty(),
+                "coalesced batch posts nothing: {:?}",
+                rig.calls.borrow()
+            );
+        }
+    }
+    assert_eq!(
+        chord_posts(&rig, ENTER),
+        [true, false],
+        "only the fresh press taps: {:?}",
+        rig.calls.borrow()
+    );
+    assert_eq!(
+        chord_posts(&rig, TAB),
+        [true, false],
+        "only the fresh press taps: {:?}",
+        rig.calls.borrow()
+    );
+    stop_owner(&mut rig);
+}
+
+// Review defect 3 RED. Hold fires once (blue). Then capture history starves for > 50 ms (continuous refresh
+// writes keep every capture from completing) while fresh input keeps liveness healthy. A duplicate held down is
+// injected before any up. The fired one-shot latch and held membership must survive: blue stays, no second pulse,
+// no release Enter; a fresh press after the physical release works.
+#[test]
+fn enter_review_fix3_capture_starvation_preserves_fired_one_shot() {
+    let mut config = enter_config(true);
+    config
+        .definition
+        .options
+        .insert("refresh_ms".into(), toml::Value::Integer(10));
+    let (mut rig, start) = warm_enter_rig(config);
+    let p = 1000;
+    rig.owner.push_key(18, true);
+    let mut ack_from = 0;
+    let mut last_writes = rig.owner.snapshot().write_reports;
+    let mut blue_until = None;
+    let mut starved_at_dup = false;
+    let mut timing_reset = 0;
+    for t in p..=p + 900 {
+        rig.clock.set(start + ms(t));
+        let rel = t - p;
+        if rel == 420 || rel == 470 {
+            // Duplicate held down(s), no up, AFTER capture history has starved (> 50 ms without a consumed capture).
+            starved_at_dup |= rig
+                .turns
+                .observed_at
+                .get("creator-micro")
+                .is_none_or(|at| rig.clock.now().saturating_duration_since(*at) > ms(50))
+                || timing_reset > 0;
+            rig.owner.push_key(18, true);
+        }
+        if rel == 700 {
+            rig.owner.push_key(18, false);
+        }
+        let w = rig.owner.snapshot().write_reports;
+        if w != last_writes {
+            last_writes = w;
+            ack_from = rel;
+        }
+        // After firing, every write takes 6 ms: output always in flight, captures never become Ready.
+        rig.owner
+            .set_gate(Gate::Write, rel > 310 && rel < 690 && rel < ack_from + 6);
+        rig.owner.step();
+        if t.is_multiple_of(5) {
+            let had = rig.turns.observed_at.contains_key("creator-micro");
+            rig.main();
+            if rel > 310 && had && !rig.turns.observed_at.contains_key("creator-micro") {
+                timing_reset += 1; // the capture-starvation watchdog fired
+            }
+            if rel > 310 && rel < 700 {
+                let blue = rig
+                    .engine
+                    .treatments()
+                    .get(&enter_addr())
+                    .is_some_and(|t| t.color == "#3388FF".parse().unwrap());
+                if !blue && blue_until.is_none() {
+                    blue_until = Some(rel);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        chord_posts(&rig, CMD_ENTER),
+        [true, false],
+        "exactly one pulse: {:?}",
+        rig.calls.borrow()
+    );
+    assert!(
+        chord_posts(&rig, ENTER).is_empty(),
+        "no release Enter: {:?}",
+        rig.calls.borrow()
+    );
+    assert_eq!(
+        blue_until, None,
+        "blue (fired) stays until physical release"
+    );
+    assert!(
+        timing_reset > 0,
+        "capture-history starvation watchdog actually fired after the pulse"
+    );
+    assert!(
+        starved_at_dup,
+        "duplicate down arrived while capture history was starved"
+    );
+    // Fresh press after release works.
+    rig.owner.push_key(18, true);
+    for t in p + 901..p + 1000 {
+        if t == p + 980 {
+            rig.owner.push_key(18, false);
+        }
+        separated_tick(&mut rig, start, t, 5);
+    }
+    assert_eq!(
+        chord_posts(&rig, ENTER),
+        [true, false],
+        "fresh press taps: {:?}",
+        rig.calls.borrow()
+    );
+    stop_owner(&mut rig);
+}
+
+// Review coverage: pulse-up debt on the CONTROLLER path with the real SystemEmitter. A tap or hold pulse whose up
+// fails (unknown error, cleanup claim kept) is retried by repeated advance turns until it succeeds; no new pulse/
+// down is posted meanwhile, the debt blocks a re-press from pulsing, and cleanup survives reservations and capture
+// starvation. Real Actor + frontend, same State order as `Rig::main`.
+#[test]
+fn enter_review_pulse_up_debt_retries_on_controller_path_without_new_pulse() {
+    for (case, held) in [("tap", 120u64), ("hold", 700)] {
+        let start = Instant::now();
+        let config = enter_config(true);
+        let (display, mut owner) = creator(config.clone(), start, FakeContext::new()).unwrap();
+        let clock = owner.clock();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let fail_up = Rc::new(std::cell::Cell::new(false));
+        let mut engine = Switches::new(
+            std::slice::from_ref(&config),
+            crate::switches::SystemEmitter::with_poster(DebtPoster {
+                calls: calls.clone(),
+                fail_up: fail_up.clone(),
+            }),
+        )
+        .unwrap();
+        let mut displays = DisplaySet::new(vec![Box::new(display)]);
+        let mut turns = TurnController::new(std::slice::from_ref(&config));
+        let mut plan = crate::render::render(&DisplayConfig::default(), &[]).unwrap();
+        for (index, key) in plan.keys.iter_mut().take(6).enumerate() {
+            key.key = format!("key{}", index + 1);
+            key.source = Some("rex".into());
+            key.state = Some(crate::render::AgentState::Idle);
+        }
+        assert!(matches!(
+            displays.start_transports()[0].1,
+            Ok(TransportStart::Started)
+        ));
+        let main = |engine: &mut Switches<_>,
+                    displays: &mut DisplaySet,
+                    turns: &mut TurnController,
+                    now| {
+            turns.service_transports(
+                engine,
+                displays,
+                vec![],
+                InputPollBudget {
+                    deadline: now + ms(5),
+                    max_raw_frames: 128,
+                },
+                || now,
+                false,
+            );
+            displays.publish_feedback(&plan, &engine.treatments());
+            turns.request_captures(engine, displays, now);
+        };
+        let enter = enter_addr();
+        let p = 1000;
+        let mut debt_seen = false;
+        for t in 0..=p + 1200 {
+            clock.set(start + ms(t));
+            let rel = t.saturating_sub(p);
+            if t == p {
+                fail_up.set(true);
+                owner.push_key(18, true);
+            }
+            if t == p + held {
+                owner.push_key(18, false);
+            }
+            // While debt is outstanding: a re-press (must not pulse) and capture starvation via blocked writes.
+            if t == p + held + 30 {
+                owner.push_key(18, true);
+            }
+            if t == p + held + 60 {
+                owner.push_key(18, false);
+            }
+            owner.set_gate(Gate::Write, t > p + held && rel < held + 120);
+            if t == p + held + 200 {
+                fail_up.set(false);
+            }
+            owner.step();
+            if t.is_multiple_of(5) {
+                main(&mut engine, &mut displays, &mut turns, start + ms(t));
+                if t > p + held && t < p + held + 200 {
+                    debt_seen |= engine.posting_observation().cleanup_pending;
+                }
+            }
+        }
+        let calls = calls.borrow();
+        let downs = calls.iter().filter(|(_, d)| *d).count();
+        let ups = calls.iter().filter(|(_, d)| !*d).count();
+        assert!(debt_seen, "{case}: pulse-up debt observed: {calls:?}");
+        assert_eq!(
+            downs, 1,
+            "{case}: exactly one pulse down, no new pulse while in debt: {calls:?}"
+        );
+        assert!(
+            ups >= 2,
+            "{case}: failed up retried by repeated advance: {calls:?}"
+        );
+        assert!(
+            !engine.output_down(),
+            "{case}: cleanup eventually succeeded"
+        );
+        assert!(!engine.posting_observation().cleanup_pending, "{case}");
+        let chord = if case == "tap" { ENTER } else { CMD_ENTER };
+        assert!(
+            calls.iter().all(|(c, _)| format!("{c:?}").contains(chord)),
+            "{case}: only its own chord: {calls:?}"
+        );
+        assert!(
+            engine
+                .treatments()
+                .get(&enter)
+                .is_none_or(|t| t.color != "#3388FF".parse().unwrap()),
+            "{case}"
+        );
+        owner.stop();
+        for _ in 0..20 {
+            owner.step();
+        }
+    }
+}
+
+// Review coverage: CHAINED reservations in ONE real frontend. The controller re-installs abutting windows
+// ([0,30) then [30,60) then [60,90) relative) while feedback stays unchanged and the 5 ms periodic refresh is
+// due throughout. Total contiguous deferral is capped at RESERVATION_MAX (30 ms) across the chain, so the
+// refresh is submitted inside the chain instead of being starved for 90 ms.
+#[test]
+fn enter_review_chained_reservations_in_one_frontend_never_starve() {
+    let mut config = enter_config(true);
+    config
+        .definition
+        .options
+        .insert("refresh_ms".into(), toml::Value::Integer(5));
+    let (mut rig, start) = warm_enter_rig(config);
+    let base = start + ms(1000);
+    let mut writes_at = vec![];
+    let mut last = rig.owner.snapshot().write_reports;
+    let treatments = rig.engine.treatments();
+    for rel in 0..=120u64 {
+        let now = base + ms(rel);
+        rig.clock.set(now);
+        rig.owner.step();
+        if rel.is_multiple_of(5) {
+            let window = (rel < 90).then(|| {
+                let k = rel / 30;
+                (base + ms(k * 30), base + ms(k * 30 + 30))
+            });
+            rig.displays.reserve_lighting("creator-micro", window);
+            rig.displays.publish_feedback(&rig.plan, &treatments);
+        }
+        let w = rig.owner.snapshot().write_reports;
+        if w != last {
+            writes_at.push(rel);
+            last = w;
+        }
+    }
+    let inside: Vec<_> = writes_at
+        .iter()
+        .copied()
+        .filter(|r| (30..90).contains(r))
+        .collect();
+    // rel 0..5: the in-flight write of the frame submitted by the last warm-up publish (not a new submit).
+    assert!(
+        !writes_at.iter().any(|r| (10..30).contains(r)),
+        "first 30 ms deferred: {writes_at:?}"
+    );
+    assert!(
+        !inside.is_empty(),
+        "refresh starved across the chained reservation: {writes_at:?}"
+    );
+    assert!(
+        writes_at.iter().any(|r| *r >= 90),
+        "flushed after the chain: {writes_at:?}"
+    );
+    stop_owner(&mut rig);
+}
+
+// Final-review blocker (real Actor + frontend). Hard-fault cancel (resolved partial between main turns, no Reset)
+// -> capture-history watchdog actually runs (slow lighting writes keep every capture from completing while input
+// liveness stays fresh) -> duplicate held DOWNs injected only AFTER the watchdog ran -> short "up" window / held
+// through a later covering proof window -> physical release. The cancelled physical gesture must never replay (no
+// tap, no hold, no revived white/blue); the release clears it; a fresh tap and a fresh hold then work.
+fn hard_cancel_then_capture_history_reset(case: &str, release_after_dups: u64) {
+    let mut config = enter_config(true);
+    config
+        .definition
+        .options
+        .insert("refresh_ms".into(), toml::Value::Integer(10));
+    let (mut rig, start) = warm_enter_rig(config);
+    let press = 1000;
+    rig.owner.push_key(18, true);
+    for tick in press..=press + 105 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    assert!(
+        rig.engine.tap_hold_pending("creator-micro"),
+        "{case}: pending"
+    );
+    // Resolved partial between main turns: hard generation +1, no Reset, no Actor quarantine.
+    let before = hard_generation(&rig);
+    rig.owner.push_raw(rpc_chunk(r#"{"m":"#));
+    rig.owner.set_gate(Gate::Read, true);
+    let mut exposed = false;
+    for t in press + 106..press + 110 {
+        rig.clock.set(start + ms(t));
+        rig.owner.step();
+        if !exposed && hard_generation(&rig) != before {
+            exposed = true;
+            rig.owner.set_gate(Gate::Read, false);
+            rig.owner.push_raw(rpc_chunk(r#""unrelated"}"#));
+        }
+    }
+    assert!(
+        exposed && hard_generation(&rig) == before + 1,
+        "{case}: resolved hard partial"
+    );
+    assert!(
+        !rig.owner.ready_blockers().contains(&"actor_quarantined"),
+        "{case}: no Actor quarantine"
+    );
+    rig.clock.set(start + ms(press + 110));
+    rig.owner.step();
+    rig.main();
+    assert!(
+        !rig.engine.tap_hold_pending("creator-micro"),
+        "{case}: hard fault cancelled the pending gesture"
+    );
+    assert!(
+        rig.engine.held_for(&enter_addr()),
+        "{case}: still physically held"
+    );
+    // Starve capture history: every lighting write stays in flight 6 ms, so no capture completes; input stays live.
+    let mut last_writes = rig.owner.snapshot().write_reports;
+    let mut ack_from = press + 110;
+    let mut watchdog_at = None;
+    let mut dups = 0;
+    let release_at = std::cell::Cell::new(None);
+    let mut revived = vec![];
+    for t in press + 111..=press + 1600 {
+        rig.clock.set(start + ms(t));
+        let w = rig.owner.snapshot().write_reports;
+        if w != last_writes {
+            last_writes = w;
+            ack_from = t;
+        }
+        let starving = release_at.get().is_none();
+        rig.owner
+            .set_gate(Gate::Write, starving && t < ack_from + 6);
+        if let Some(at) = watchdog_at
+            && starving
+        {
+            // Duplicate held downs strictly after the watchdog actually ran; then release.
+            if t == at + 5 || t == at + 40 {
+                rig.owner.push_key(18, true);
+                dups += 1;
+            }
+            if t == at + 40 + release_after_dups {
+                rig.owner.push_key(18, false);
+                release_at.set(Some(t));
+            }
+        }
+        rig.owner.step();
+        if t.is_multiple_of(5) {
+            let had = rig.turns.observed_at.contains_key("creator-micro");
+            rig.main();
+            if watchdog_at.is_none() && had && !rig.turns.observed_at.contains_key("creator-micro")
+            {
+                watchdog_at = Some(t);
+            }
+            if let Some(cue) = rig.engine.treatments().get(&enter_addr())
+                && release_at.get().is_none_or(|r| t < r + 100)
+            {
+                revived.push((t - press, cue.color));
+            }
+        }
+    }
+    assert!(
+        watchdog_at.is_some(),
+        "{case}: capture-history watchdog actually ran"
+    );
+    assert_eq!(dups, 2, "{case}: duplicates injected after the watchdog");
+    assert!(
+        release_at.get().is_some(),
+        "{case}: physical release delivered"
+    );
+    assert!(
+        rig.calls.borrow().is_empty(),
+        "{case}: no tap/hold/replay: {:?}",
+        rig.calls.borrow()
+    );
+    assert!(
+        revived.is_empty(),
+        "{case}: no revived white/blue: {revived:?}"
+    );
+    assert!(
+        !rig.engine.held_for(&enter_addr()),
+        "{case}: physical release cleared membership"
+    );
+    // Fresh gestures work (not permanently quarantined).
+    let base = press + 1601;
+    rig.owner.push_key(18, true);
+    for t in base..base + 1000 {
+        match t - base {
+            80 => rig.owner.push_key(18, false),
+            200 => rig.owner.push_key(18, true),
+            900 => rig.owner.push_key(18, false),
+            _ => {}
+        }
+        separated_tick(&mut rig, start, t, 5);
+    }
+    assert_eq!(
+        chord_posts(&rig, ENTER),
+        [true, false],
+        "{case}: fresh tap: {:?}",
+        rig.calls.borrow()
+    );
+    assert_eq!(
+        chord_posts(&rig, CMD_ENTER),
+        [true, false],
+        "{case}: fresh hold: {:?}",
+        rig.calls.borrow()
+    );
+    stop_owner(&mut rig);
+}
+#[test]
+fn enter_final_hard_cancel_capture_reset_duplicate_down_short_window_no_tap() {
+    hard_cancel_then_capture_history_reset("short", 20);
+}
+#[test]
+fn enter_final_hard_cancel_capture_reset_duplicate_down_held_no_hold() {
+    hard_cancel_then_capture_history_reset("held", 500);
+}
+
+// Diagnostic matrix (ignored; prints only): pending cue on/off x LED write latency x periodic refresh.
+#[test]
+#[ignore = "diagnostic matrix, prints only"]
+fn enter_timed_matrix() {
+    for (cue, ack, refresh) in [
+        (false, 0, None),
+        (true, 0, None),
+        (true, 5, None),
+        (true, 15, None),
+        (false, 0, Some(60_000)),
+        (true, 0, Some(60_000)),
+    ] {
+        for held in [127u64, 1000] {
+            let run = enter_run_with(cue, held, ack, refresh);
+            println!(
+                "[enter-matrix] cue={cue} write_ack_ms={ack} refresh_ms={refresh:?} held={held}: posts={:?} expired={} ready_seen={} writes={} quarantined_after_ms={:?} blockers_until_expiry={:?}",
+                run.posts,
+                run.capture_expired,
+                run.ready_seen_while_pending,
+                run.write_reports_during_press,
+                run.quarantined_after_down,
+                run.blockers
+            );
+        }
+    }
 }

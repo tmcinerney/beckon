@@ -193,6 +193,41 @@ impl CreatorDriver {
     pub(crate) fn set_read_step(&self, step: Duration) {
         self.io.read_step.set(step);
     }
+    /// TEST-ONLY read-only probe of the Actor-side capture-Ready predicates (transport.rs Ready block), so a
+    /// reproduction can name which one blocks. No production logging; never used by control.
+    pub(crate) fn ready_blockers(&self) -> Vec<&'static str> {
+        let s = self.actor.endpoint.shared.lock().unwrap();
+        let mut b = vec![];
+        if s.completed_revision != s.revision {
+            b.push("revision_incomplete");
+        }
+        if s.clear_bits != 0 {
+            b.push("clear_bits");
+        }
+        if s.quarantined != 0 {
+            b.push("actor_quarantined");
+        }
+        if s.overflow.is_some() {
+            b.push("overflow");
+        }
+        if !matches!(
+            s.capture,
+            Some(super::CapturePhase::Pending(_)) | Some(super::CapturePhase::Ready(_))
+        ) {
+            b.push("no_pending_capture");
+        }
+        drop(s);
+        if self.actor.required.is_some() {
+            b.push("required_inflight");
+        }
+        if self.actor.output.is_some() {
+            b.push("output_inflight");
+        }
+        if self.actor.job.is_some() {
+            b.push("job_inflight");
+        }
+        b
+    }
     /// Read-only probe of the owner's persistent hard-fault generation.
     pub(crate) fn hard_generation(&self) -> u64 {
         self.actor.endpoint.shared.lock().unwrap().hard_generation

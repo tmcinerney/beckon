@@ -199,6 +199,8 @@ pub struct Switches<E: Emitter> {
 }
 
 pub type TrustedDevices = BTreeSet<String>;
+/// TapHoldChords decision window: a hold may fire only from a proof observed in [D, D + this).
+pub const TAP_HOLD_DECISION: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlFailure {
@@ -347,6 +349,145 @@ impl<E: Emitter> Switches<E> {
         }
     }
 
+    /// TapHoldChords gesture pending: held, not quarantined, not fired, original start known.
+    pub fn tap_hold_pending(&self, device: &str) -> bool {
+        self.controls.iter().any(|c| {
+            c.device == device
+                && Self::tap_hold(c)
+                && !c.quarantined
+                && !c.hold_fired
+                && c.since.is_some()
+                && !c.held.is_empty()
+        })
+    }
+    /// Final decision failure: quarantine pending TapHoldChords on this device (no output; release clears).
+    pub fn cancel_tap_hold(&mut self, device: &str) -> bool {
+        !self.expire_tap_hold(device, None).is_empty()
+    }
+    /// AIDEV-NOTE: per-control decision timeout. Quarantines ONLY pending TapHoldChords whose OWN original
+    /// D + TAP_HOLD_DECISION has elapsed at `now` (all of them when `now` is None); other controls keep their start,
+    /// membership and cue. Returns the expired controls' diagnostic ordinals for attribution.
+    pub fn expire_tap_hold(&mut self, device: &str, now: Option<Instant>) -> Vec<u16> {
+        let mut expired = Vec::new();
+        for control in &mut self.controls {
+            if control.device != device || !Self::tap_hold(control) || control.hold_fired {
+                continue;
+            }
+            let Some(since) = control.since else {
+                continue;
+            };
+            let due = now.is_none_or(|now| {
+                control
+                    .tap
+                    .and_then(|t| since.checked_add(t + TAP_HOLD_DECISION))
+                    .is_some_and(|end| now >= end)
+            });
+            if due {
+                control.quarantined = true;
+                control.since = None;
+                expired.push(control.diagnostic_ordinal);
+            }
+        }
+        expired
+    }
+    /// AIDEV-NOTE: hard-fault invalidation (review fix 1). Every HELD TapHoldChords on the device (pending or
+    /// already fired) is quarantined until its physical release: no tap, no hold, no replay from a later
+    /// completion/duplicate down. Pulse-up debt is untouched (advance keeps retrying it). Returns ordinals.
+    pub fn invalidate_tap_hold(&mut self, device: &str) -> Vec<u16> {
+        let mut hit = Vec::new();
+        for control in &mut self.controls {
+            if control.device == device && Self::tap_hold(control) && !control.held.is_empty() {
+                control.quarantined = true;
+                control.since = None;
+                hit.push(control.diagnostic_ordinal);
+            }
+        }
+        hit
+    }
+    /// Rearm ONLY idle TapHoldChords controls (legacy timed/ordinary quarantine semantics unchanged).
+    pub fn rearm_tap_hold(&mut self, device: &str) {
+        for control in &mut self.controls {
+            if control.device == device
+                && Self::tap_hold(control)
+                && control.held.is_empty()
+                && control.pulse_cleanup.is_none()
+                && !control.release_debt
+            {
+                control.quarantined = false;
+            }
+        }
+    }
+    /// AIDEV-NOTE (review fix 3): capture-only history loss. Spares every FIRED, still-held TapHoldChords (its
+    /// one-shot latch, held membership and blue cue survive until physical release or a genuine reset/hard fault)
+    /// and, when `spare_pending` (caller verified fresh liveness), healthy PENDING ones. Every other timed control,
+    /// including legacy Chord TapHold, keeps exact `reset_timed` semantics (pulse-up debt cleanup included).
+    ///
+    /// AIDEV-NOTE (final review): a CANCELLED still-held TapHoldChords (hard-fault invalidated or decision timed out:
+    /// quarantined, held) is likewise never reset here: capture-only loss must not turn "held but cancelled" into
+    /// "idle and rearmable" (a duplicate held down would replay). Its quarantine ends only at the last physical up.
+    /// Genuine Reset/epoch cleanup (`reset_device`) keeps full-clear semantics; pulse-up debt keeps retrying in advance.
+    pub fn reset_timed_capture_loss(&mut self, device: &str, spare_pending: bool) -> Result<()> {
+        self.reset_controls(device, |c| {
+            Self::timed(c) && !Self::capture_loss_spares(c, spare_pending)
+        })
+    }
+    /// `cancel_pending` for a non-decisional capture miss: never touches a fired, still-held TapHoldChords; spares
+    /// pending ones too when `spare_pending`. Legacy timed controls are cancelled exactly as before.
+    pub fn cancel_pending_capture_miss(&mut self, device: &str, spare_pending: bool) {
+        for control in &mut self.controls {
+            if control.device == device
+                && control.hold_chord.is_some()
+                && !Self::fired_tap_hold(control)
+                && !(spare_pending && Self::tap_hold(control))
+            {
+                control.quarantined = true;
+                control.since = None;
+                control.hold_fired = false;
+            }
+        }
+    }
+    fn fired_tap_hold(c: &Control) -> bool {
+        Self::tap_hold(c) && c.hold_fired && !c.held.is_empty()
+    }
+    fn cancelled_held_tap_hold(c: &Control) -> bool {
+        Self::tap_hold(c) && c.quarantined && !c.held.is_empty()
+    }
+    /// Held TapHoldChords whose gesture state capture-only loss must not reset: fired, cancelled (quarantined) or,
+    /// with verified fresh liveness, healthy pending.
+    fn capture_loss_spares(c: &Control, spare_pending: bool) -> bool {
+        Self::fired_tap_hold(c)
+            || Self::cancelled_held_tap_hold(c)
+            || (spare_pending && Self::pending_tap_hold(c))
+    }
+    fn pending_tap_hold(c: &Control) -> bool {
+        Self::tap_hold(c)
+            && !c.quarantined
+            && !c.hold_fired
+            && c.since.is_some()
+            && !c.held.is_empty()
+    }
+    /// Earliest original-start + threshold among pending TapHoldChords (the absolute decision time D).
+    pub fn tap_hold_deadline(&self, device: &str) -> Option<Instant> {
+        self.controls
+            .iter()
+            .filter(|c| {
+                c.device == device
+                    && Self::tap_hold(c)
+                    && !c.quarantined
+                    && !c.hold_fired
+                    && !c.held.is_empty()
+            })
+            .filter_map(|c| {
+                c.since
+                    .zip(c.tap)
+                    .and_then(|(since, t)| since.checked_add(t))
+            })
+            .min()
+    }
+    fn tap_hold(control: &Control) -> bool {
+        control.hold_chord.is_some() && control.chord.is_some() && control.mode.is_none()
+    }
+
     /// The turn controller calls this only after an exhausted clean fence.
     pub fn rearm_device(&mut self, device: &str) {
         for control in &mut self.controls {
@@ -459,12 +600,17 @@ impl<E: Emitter> Switches<E> {
             {
                 continue;
             }
+            let tap_hold = Self::tap_hold(control);
             if control
                 .since
                 .zip(control.tap)
                 .is_some_and(|(since, threshold)| {
-                    observed(&control.device)
-                        .is_some_and(|at| at >= since && at.duration_since(since) >= threshold)
+                    observed(&control.device).is_some_and(|at| {
+                        at >= since
+                            && at.duration_since(since) >= threshold
+                            // A late proof beyond the bounded decision window never authorizes.
+                            && (!tap_hold || at.duration_since(since) < threshold + TAP_HOLD_DECISION)
+                    })
                 })
             {
                 control.since = None;
@@ -585,7 +731,19 @@ impl<E: Emitter> Switches<E> {
 
     /// Duplicate press/release reports and overlapping members are idempotent.
     pub fn event(&mut self, address: &Address, pressed: bool, now: Instant) -> Result<()> {
-        let result = self.event_inner(address, pressed, now);
+        self.event_at(address, pressed, Some(now), now)
+    }
+    /// AIDEV-NOTE: `receipt` is the edge's ORIGINAL host receipt (gesture clock); `now` is the decision/
+    /// posting clock. TapHoldChords start at the first member's original down and classify the last member's
+    /// release from its original up. A missing/future receipt for a timed edge fails closed (quarantine).
+    pub fn event_at(
+        &mut self,
+        address: &Address,
+        pressed: bool,
+        receipt: Option<Instant>,
+        now: Instant,
+    ) -> Result<()> {
+        let result = self.event_inner(address, pressed, receipt, now);
         if let Err(error) = &result {
             for control in &mut self.controls {
                 if control.members.contains(address) {
@@ -595,7 +753,13 @@ impl<E: Emitter> Switches<E> {
         }
         result
     }
-    fn event_inner(&mut self, address: &Address, pressed: bool, now: Instant) -> Result<()> {
+    fn event_inner(
+        &mut self,
+        address: &Address,
+        pressed: bool,
+        receipt: Option<Instant>,
+        now: Instant,
+    ) -> Result<()> {
         for control in &mut self.controls {
             if !control.members.contains(address) {
                 continue;
@@ -611,19 +775,28 @@ impl<E: Emitter> Switches<E> {
                 return Ok(());
             }
             if control.hold_chord.is_some() {
+                // Gesture clock: original receipt; unknown/future provenance never classifies.
+                let at = receipt.filter(|at| *at <= now);
                 if held {
                     if !control.quarantined && control.pulse_cleanup.is_none() {
-                        control.since = Some(now);
-                        control.hold_fired = false;
+                        match at {
+                            Some(at) => {
+                                control.since = Some(at);
+                                control.hold_fired = false;
+                            }
+                            None => {
+                                control.quarantined = true;
+                                control.since = None;
+                            }
+                        }
                     }
                 } else {
                     let since = control.since.take();
                     let short = !control.quarantined
                         && !control.hold_fired
-                        && since.is_some_and(|since| {
-                            now >= since
-                                && now.duration_since(since)
-                                    < control.tap.expect("validated timing")
+                        && since.zip(at).is_some_and(|(since, at)| {
+                            at >= since
+                                && at.duration_since(since) < control.tap.expect("validated timing")
                         });
                     if since.is_some() && !short && !control.hold_fired {
                         // AIDEV-NOTE: processing time cannot classify a queued
@@ -1198,6 +1371,415 @@ mod tests {
     }
     fn address(id: u8) -> Address {
         format!("pad:{id}").try_into().unwrap()
+    }
+    fn tap_hold_setup() -> (Switches<Fake>, Rc<RefCell<Vec<bool>>>) {
+        let definition = toml::from_str("adapter='test'\n[keys.send]\nmembers=['pad:18']\naction='send'\n[actions.send]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['cmd','enter']\nhold_ms=300").unwrap();
+        let device = DeviceConfig {
+            id: "pad".into(),
+            path: "pad.toml".into(),
+            definition,
+        };
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        (
+            Switches::new(&[device], Fake(calls.clone())).unwrap(),
+            calls,
+        )
+    }
+    // enter-timing-forward: the gesture clock is the ORIGINAL receipt; the decision clock is `now`.
+    #[test]
+    fn tap_hold_original_receipts_classify_and_fail_closed() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        // Fresh pre-D up processed after D: tap from original receipts.
+        let (mut sw, calls) = tap_hold_setup();
+        sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+        sw.event_at(&address(18), false, Some(t0 + ms(299)), t0 + ms(320))
+            .unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            [true, false],
+            "299ms original gesture is a tap even processed at 320"
+        );
+        // Up exactly at D: never a tap, never a retroactive hold.
+        let (mut sw, calls) = tap_hold_setup();
+        sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+        sw.event_at(&address(18), false, Some(t0 + ms(300)), t0 + ms(301))
+            .unwrap();
+        assert!(calls.borrow().is_empty());
+        // Backward up receipt (before the original down): fail closed, never a tap.
+        let (mut sw, calls) = tap_hold_setup();
+        sw.event_at(&address(18), true, Some(t0 + ms(10)), t0 + ms(10))
+            .unwrap();
+        sw.event_at(&address(18), false, Some(t0 + ms(5)), t0 + ms(20))
+            .unwrap();
+        assert!(calls.borrow().is_empty(), "backward up never classifies");
+        // Missing up receipt: fail closed.
+        let (mut sw, calls) = tap_hold_setup();
+        sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+        sw.event_at(&address(18), false, None, t0 + ms(100))
+            .unwrap();
+        assert!(calls.borrow().is_empty());
+        // Future up receipt: fail closed.
+        let (mut sw, calls) = tap_hold_setup();
+        sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+        sw.event_at(&address(18), false, Some(t0 + ms(150)), t0 + ms(100))
+            .unwrap();
+        assert!(calls.borrow().is_empty());
+        // Missing or future down receipt: quarantined, no pending deadline, release posts nothing, then rearm.
+        for down in [None, Some(t0 + ms(5))] {
+            let (mut sw, calls) = tap_hold_setup();
+            sw.event_at(&address(18), true, down, t0).unwrap();
+            assert!(sw.tap_hold_deadline("pad").is_none() && !sw.tap_hold_pending("pad"));
+            sw.event_at(&address(18), false, Some(t0 + ms(50)), t0 + ms(50))
+                .unwrap();
+            assert!(calls.borrow().is_empty());
+            sw.rearm_tap_hold("pad");
+            sw.event_at(&address(18), true, Some(t0 + ms(60)), t0 + ms(60))
+                .unwrap();
+            sw.event_at(&address(18), false, Some(t0 + ms(90)), t0 + ms(90))
+                .unwrap();
+            assert_eq!(*calls.borrow(), [true, false]);
+        }
+    }
+    #[test]
+    fn tap_hold_proof_window_is_bounded_and_one_shot() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let (mut sw, calls) = tap_hold_setup();
+        sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+        assert_eq!(sw.tap_hold_deadline("pad"), Some(t0 + ms(300)));
+        // Proof before D never fires.
+        sw.advance_observed(t0 + ms(300), "pad", t0 + ms(299));
+        assert!(calls.borrow().is_empty());
+        // Late proof at/after D+10 never authorizes.
+        sw.advance_observed(t0 + ms(311), "pad", t0 + ms(310));
+        assert!(calls.borrow().is_empty());
+        // Proof inside [D, D+10) fires once; a repeated proof and the release add nothing.
+        sw.advance_observed(t0 + ms(306), "pad", t0 + ms(305));
+        sw.advance_observed(t0 + ms(307), "pad", t0 + ms(306));
+        sw.event_at(&address(18), false, Some(t0 + ms(900)), t0 + ms(900))
+            .unwrap();
+        assert_eq!(*calls.borrow(), [true, false]);
+        // cancel_tap_hold: no output, idle afterwards.
+        let (mut sw, calls) = tap_hold_setup();
+        sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+        assert!(sw.cancel_tap_hold("pad"));
+        sw.advance_observed(t0 + ms(305), "pad", t0 + ms(304));
+        sw.event_at(&address(18), false, Some(t0 + ms(400)), t0 + ms(400))
+            .unwrap();
+        assert!(calls.borrow().is_empty());
+        assert!(sw.treatments().is_empty());
+    }
+    // Review fix 3, unit level: a capture miss (non-decisional cancel) and capture-history reset after the hold
+    // fired keep its one-shot latch, held membership and blue cue; a duplicate held down posts nothing; release
+    // posts nothing; the next fresh press works. Legacy Chord TapHold is still cancelled/reset as before.
+    #[test]
+    fn tap_hold_fired_one_shot_survives_capture_miss_and_history_reset() {
+        let ms = Duration::from_millis;
+        for (path, spare) in [
+            ("miss", false),
+            ("miss", true),
+            ("reset", false),
+            ("reset", true),
+        ] {
+            let (mut sw, calls) = tap_hold_setup();
+            let t0 = Instant::now();
+            sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+            sw.advance_observed(t0 + ms(301), "pad", t0 + ms(300));
+            assert_eq!(*calls.borrow(), [true, false], "{path}/{spare}: fired once");
+            if path == "miss" {
+                sw.cancel_pending_capture_miss("pad", spare);
+            } else {
+                sw.reset_timed_capture_loss("pad", spare).unwrap();
+            }
+            assert!(sw.held_for(&address(18)), "{path}/{spare}: membership kept");
+            assert!(
+                sw.snapshot(t0 + ms(360))
+                    .iter()
+                    .any(|c| c.phase == ControlPhase::HoldFired),
+                "{path}/{spare}: blue kept"
+            );
+            sw.event_at(&address(18), true, Some(t0 + ms(370)), t0 + ms(370))
+                .unwrap();
+            sw.advance_observed(t0 + ms(700), "pad", t0 + ms(699));
+            sw.event_at(&address(18), false, Some(t0 + ms(800)), t0 + ms(800))
+                .unwrap();
+            assert_eq!(
+                calls.borrow().len(),
+                2,
+                "{path}/{spare}: one pulse, no release tap: {:?}",
+                calls.borrow()
+            );
+            sw.event_at(&address(18), true, Some(t0 + ms(900)), t0 + ms(900))
+                .unwrap();
+            sw.event_at(&address(18), false, Some(t0 + ms(950)), t0 + ms(950))
+                .unwrap();
+            assert_eq!(calls.borrow().len(), 4, "{path}/{spare}: fresh press taps");
+        }
+        // Contrast: a genuine hard fault (invalidate_tap_hold) DOES clear a fired, held control's cue and keeps it
+        // quarantined until physical release; still exactly one pulse.
+        let (mut sw, calls) = tap_hold_setup();
+        let t0 = Instant::now();
+        sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+        sw.advance_observed(t0 + ms(301), "pad", t0 + ms(300));
+        assert_eq!(sw.invalidate_tap_hold("pad").len(), 1);
+        assert!(
+            sw.snapshot(t0 + ms(310))
+                .iter()
+                .all(|c| c.phase == ControlPhase::Idle),
+            "hard fault clears blue"
+        );
+        sw.event_at(&address(18), false, Some(t0 + ms(400)), t0 + ms(400))
+            .unwrap();
+        assert_eq!(calls.borrow().len(), 2);
+        // Legacy Chord TapHold keeps exact capture-loss cleanup.
+        let (mut legacy, _) = setup("tap-hold");
+        let t0 = Instant::now();
+        legacy.event(&address(16), true, t0).unwrap();
+        legacy.reset_timed_capture_loss("pad", true).unwrap();
+        assert!(
+            !legacy.held_for(&address(16)),
+            "legacy timed reset unchanged"
+        );
+    }
+    // Final-review blocker: capture-only history loss must not turn a held-but-CANCELLED TapHoldChords (hard-fault
+    // invalidated, decision-timed-out, or fired then invalidated) into idle/rearmable. Membership and quarantine
+    // survive until the LAST physical release; a duplicate held down, a late proof and the up emit nothing; the
+    // next genuine press works. Genuine shared reset (`reset_device`) keeps its distinct full-clear semantics.
+    #[test]
+    fn tap_hold_cancelled_held_survives_capture_history_reset_until_physical_release() {
+        let ms = Duration::from_millis;
+        let pressed_idle = |sw: &Switches<Fake>, at| {
+            sw.snapshot(at)
+                .iter()
+                .any(|c| c.pressed && c.phase == ControlPhase::Idle)
+        };
+        for (cause, spare) in [
+            ("hard-pending", false),
+            ("hard-pending", true),
+            ("timeout", false),
+            ("timeout", true),
+            ("fired-then-hard", false),
+            ("fired-then-hard", true),
+        ] {
+            let label = format!("{cause}/{spare}");
+            let (mut sw, calls) = tap_hold_setup();
+            let t0 = Instant::now();
+            sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+            match cause {
+                "hard-pending" => assert_eq!(sw.invalidate_tap_hold("pad").len(), 1),
+                "timeout" => assert_eq!(sw.expire_tap_hold("pad", Some(t0 + ms(310))).len(), 1),
+                _ => {
+                    sw.advance_observed(t0 + ms(301), "pad", t0 + ms(300));
+                    assert_eq!(sw.invalidate_tap_hold("pad").len(), 1);
+                }
+            }
+            let fired = calls.borrow().len();
+            sw.reset_timed_capture_loss("pad", spare).unwrap();
+            sw.cancel_pending_capture_miss("pad", spare);
+            assert!(
+                sw.held_for(&address(18)),
+                "{label}: physical membership kept"
+            );
+            assert!(
+                pressed_idle(&sw, t0 + ms(320)),
+                "{label}: still held + quarantined (no white/blue)"
+            );
+            sw.rearm_tap_hold("pad");
+            assert!(
+                pressed_idle(&sw, t0 + ms(320)),
+                "{label}: idle-only rearm cannot revive it"
+            );
+            // Duplicate held down, a short window, a late "covering" proof: nothing.
+            sw.event_at(&address(18), true, Some(t0 + ms(330)), t0 + ms(330))
+                .unwrap();
+            sw.advance_observed(t0 + ms(640), "pad", t0 + ms(635));
+            sw.event_at(&address(18), true, Some(t0 + ms(650)), t0 + ms(650))
+                .unwrap();
+            assert_eq!(
+                calls.borrow().len(),
+                fired,
+                "{label}: no replay while held: {:?}",
+                calls.borrow()
+            );
+            sw.event_at(&address(18), false, Some(t0 + ms(660)), t0 + ms(660))
+                .unwrap();
+            assert_eq!(
+                calls.borrow().len(),
+                fired,
+                "{label}: physical up emits nothing"
+            );
+            assert!(
+                !sw.held_for(&address(18)),
+                "{label}: physical release clears membership"
+            );
+            // Not permanently quarantined: the controller's idle rearm frees it, and a fresh tap/hold works.
+            sw.rearm_tap_hold("pad");
+            sw.event_at(&address(18), true, Some(t0 + ms(700)), t0 + ms(700))
+                .unwrap();
+            sw.event_at(&address(18), false, Some(t0 + ms(750)), t0 + ms(750))
+                .unwrap();
+            assert_eq!(calls.borrow().len(), fired + 2, "{label}: fresh tap");
+            sw.event_at(&address(18), true, Some(t0 + ms(800)), t0 + ms(800))
+                .unwrap();
+            sw.advance_observed(t0 + ms(1101), "pad", t0 + ms(1100));
+            sw.event_at(&address(18), false, Some(t0 + ms(1200)), t0 + ms(1200))
+                .unwrap();
+            assert_eq!(calls.borrow().len(), fired + 4, "{label}: fresh hold");
+        }
+        // Partial member release: a two-member TapHoldChords keeps the cancelled gesture until the LAST up.
+        let definition = toml::from_str("adapter='test'\n[keys.send]\nmembers=['pad:16','pad:17']\naction='send'\n[actions.send]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['cmd','enter']\nhold_ms=300").unwrap();
+        let device = DeviceConfig {
+            id: "pad".into(),
+            path: "pad.toml".into(),
+            definition,
+        };
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut sw = Switches::new(&[device], Fake(calls.clone())).unwrap();
+        let t0 = Instant::now();
+        sw.event_at(&address(16), true, Some(t0), t0).unwrap();
+        sw.event_at(&address(17), true, Some(t0 + ms(5)), t0 + ms(5))
+            .unwrap();
+        sw.invalidate_tap_hold("pad");
+        sw.event_at(&address(16), false, Some(t0 + ms(20)), t0 + ms(20))
+            .unwrap();
+        sw.reset_timed_capture_loss("pad", true).unwrap();
+        sw.cancel_pending_capture_miss("pad", true);
+        assert!(sw.held_for(&address(17)), "remaining member still held");
+        sw.event_at(&address(16), true, Some(t0 + ms(40)), t0 + ms(40))
+            .unwrap();
+        sw.event_at(&address(16), false, Some(t0 + ms(60)), t0 + ms(60))
+            .unwrap();
+        sw.event_at(&address(17), false, Some(t0 + ms(80)), t0 + ms(80))
+            .unwrap();
+        assert!(
+            calls.borrow().is_empty(),
+            "no output until and at the last physical up"
+        );
+        sw.rearm_tap_hold("pad");
+        sw.event_at(&address(16), true, Some(t0 + ms(100)), t0 + ms(100))
+            .unwrap();
+        sw.event_at(&address(16), false, Some(t0 + ms(150)), t0 + ms(150))
+            .unwrap();
+        assert_eq!(calls.borrow().len(), 2, "fresh gesture works");
+        // Pulse-up debt on a fired-then-hard-cancelled HELD control: capture-loss reset spares the gesture state but
+        // must not weaken debt retry; advance keeps retrying the up (no new pulse) until it succeeds, and the control
+        // rearms only after the debt clears AND the physical release.
+        {
+            struct FlakyUp(Rc<RefCell<Vec<bool>>>, Rc<std::cell::Cell<bool>>);
+            impl Emitter for FlakyUp {
+                fn emit(&mut self, _: &Chord, down: bool) -> Result<()> {
+                    self.0.borrow_mut().push(down);
+                    if !down && self.1.get() {
+                        anyhow::bail!("unknown up failure");
+                    }
+                    Ok(())
+                }
+            }
+            let definition = toml::from_str("adapter='test'\n[keys.send]\nmembers=['pad:18']\naction='send'\n[actions.send]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['cmd','enter']\nhold_ms=300").unwrap();
+            let device = DeviceConfig {
+                id: "pad".into(),
+                path: "pad.toml".into(),
+                definition,
+            };
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let fail = Rc::new(std::cell::Cell::new(true));
+            let mut sw = Switches::new(&[device], FlakyUp(calls.clone(), fail.clone())).unwrap();
+            let t0 = Instant::now();
+            sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+            sw.advance_observed(t0 + ms(301), "pad", t0 + ms(300));
+            assert_eq!(*calls.borrow(), [true, false], "pulse down, failed up");
+            sw.invalidate_tap_hold("pad");
+            sw.reset_timed_capture_loss("pad", false).unwrap();
+            sw.cancel_pending_capture_miss("pad", false);
+            assert!(
+                sw.posting_observation().cleanup_pending
+                    || sw.snapshot(t0).iter().any(|c| c.cleanup_pending)
+            );
+            sw.advance(t0 + ms(320), &BTreeSet::new());
+            sw.advance(t0 + ms(330), &BTreeSet::new());
+            assert_eq!(
+                *calls.borrow(),
+                [true, false, false, false],
+                "advance retries the up, never a new down"
+            );
+            fail.set(false);
+            sw.advance(t0 + ms(340), &BTreeSet::new());
+            assert!(
+                sw.snapshot(t0 + ms(340)).iter().all(|c| !c.cleanup_pending),
+                "debt cleared"
+            );
+            assert_eq!(
+                calls.borrow().iter().filter(|d| **d).count(),
+                1,
+                "one pulse total"
+            );
+            sw.event_at(&address(18), true, Some(t0 + ms(350)), t0 + ms(350))
+                .unwrap();
+            assert_eq!(
+                calls.borrow().iter().filter(|d| **d).count(),
+                1,
+                "duplicate held down: no pulse"
+            );
+            sw.event_at(&address(18), false, Some(t0 + ms(400)), t0 + ms(400))
+                .unwrap();
+            sw.rearm_tap_hold("pad");
+            sw.event_at(&address(18), true, Some(t0 + ms(500)), t0 + ms(500))
+                .unwrap();
+            sw.event_at(&address(18), false, Some(t0 + ms(550)), t0 + ms(550))
+                .unwrap();
+            assert_eq!(
+                calls.borrow().iter().filter(|d| **d).count(),
+                2,
+                "fresh tap after debt + release"
+            );
+        }
+        // Contrast: a genuine shared reset keeps its full-clear semantics (membership dropped; ordered Actor
+        // quarantine, not this engine, owns still-held keys after a real Reset).
+        let (mut sw, _) = tap_hold_setup();
+        sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+        sw.invalidate_tap_hold("pad");
+        sw.reset_device("pad").unwrap();
+        assert!(
+            !sw.held_for(&address(18)),
+            "reset_device still clears membership"
+        );
+    }
+    #[test]
+    fn tap_hold_expiry_is_per_control_with_staggered_deadlines() {
+        let ms = Duration::from_millis;
+        let definition = toml::from_str("adapter='test'\n[keys.a]\nmembers=['pad:18']\naction='a'\n[keys.b]\nmembers=['pad:12']\naction='b'\n[actions.a]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['cmd','enter']\nhold_ms=300\n[actions.b]\nkind='tap-hold-chords'\ntap_keys=['tab']\nhold_keys=['cmd','tab']\nhold_ms=300").unwrap();
+        let device = DeviceConfig {
+            id: "pad".into(),
+            path: "pad.toml".into(),
+            definition,
+        };
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut sw = Switches::new(&[device], Fake(calls.clone())).unwrap();
+        let t0 = Instant::now();
+        sw.event_at(&address(18), true, Some(t0), t0).unwrap();
+        sw.event_at(&address(12), true, Some(t0 + ms(200)), t0 + ms(200))
+            .unwrap();
+        assert!(
+            sw.expire_tap_hold("pad", Some(t0 + ms(309))).is_empty(),
+            "A not yet due"
+        );
+        assert_eq!(
+            sw.expire_tap_hold("pad", Some(t0 + ms(310))).len(),
+            1,
+            "only A expires at its own D+10"
+        );
+        assert_eq!(
+            sw.tap_hold_deadline("pad"),
+            Some(t0 + ms(500)),
+            "B's deadline survives"
+        );
+        sw.event_at(&address(12), false, Some(t0 + ms(327)), t0 + ms(327))
+            .unwrap();
+        assert_eq!(*calls.borrow(), [true, false], "B still taps");
+        sw.event_at(&address(18), false, Some(t0 + ms(400)), t0 + ms(400))
+            .unwrap();
+        assert_eq!(calls.borrow().len(), 2, "A expired: no output on release");
     }
     fn setup(mode: &str) -> (Switches<Fake>, Rc<RefCell<Vec<bool>>>) {
         let timing = if mode == "tap-hold" { "tap_ms=300" } else { "" };

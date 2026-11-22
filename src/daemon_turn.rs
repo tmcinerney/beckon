@@ -39,6 +39,10 @@ struct Control {
 
 /// Ordinary actor trust bound: original receipt and owner liveness age.
 const ORDINARY_AGE: Duration = Duration::from_millis(50);
+/// TapHoldChords decision window: proof must cover the absolute deadline D within [D, D+DECISION).
+const DECISION: Duration = crate::switches::TAP_HOLD_DECISION;
+/// Lighting reservation before D (bounded D-lite): [D - RESERVE_BEFORE, D + DECISION).
+const RESERVE_BEFORE: Duration = Duration::from_millis(20);
 
 /// AIDEV-NOTE: one bounded soft-uncertainty episode per device. Deadlines are PER
 /// opted-in owned Hold control, fixed at `anchor + G` when the episode starts (anchor =
@@ -149,6 +153,23 @@ pub struct TurnController {
 }
 
 impl TurnController {
+    /// AIDEV-NOTE: a non-decisional capture miss (expired/busy/invalid/claim/consume rejection, capture-history
+    /// gap) spares a healthy pending TapHoldChords gesture ONLY with independent fresh owner liveness; without it
+    /// everything is cancelled exactly as before.
+    fn cancel_nondecisional<E: Emitter>(
+        &self,
+        engine: &mut Switches<E>,
+        device: &str,
+        now: Instant,
+    ) {
+        // A fired, still-held one-shot is never erased by a capture miss (review fix 3).
+        engine.cancel_pending_capture_miss(device, self.fresh_live(device, now));
+    }
+    fn fresh_live(&self, device: &str, now: Instant) -> bool {
+        self.live
+            .get(device)
+            .is_some_and(|at| *at <= now && now.duration_since(*at) <= ORDINARY_AGE)
+    }
     fn timing_slot(&self, device: &str) -> Option<usize> {
         if !diag::enabled() {
             return None;
@@ -490,6 +511,22 @@ impl TurnController {
                                 let _ = engine.release_ownership(&device);
                                 engine.cancel_pending(&device);
                             }
+                            // AIDEV-NOTE (review fix 1): a changed hard generation is a hard fault even when the
+                            // partial was already resolved before this poll (no Reset, Continuous, fresh). Held
+                            // TapHoldChords never rely on mic/grace protection: invalidate them BEFORE this poll's
+                            // edges are applied or anything advances.
+                            for control in engine.invalidate_tap_hold(&device) {
+                                diag::emit(
+                                    Code::TimingCancel,
+                                    Context {
+                                        epoch: Some(*epoch),
+                                        control,
+                                        ..Default::default()
+                                    },
+                                    1,
+                                    owner.hard_generation,
+                                );
+                            }
                             self.episodes.remove(&device);
                             self.hard_base.insert(device.clone(), owner.hard_generation);
                         }
@@ -582,8 +619,8 @@ impl TurnController {
                 // timed controls (TapHoldChords + legacy Chord TapHold, unchanged
                 // semantics) and clear timed history so a genuine capture can
                 // re-establish trust; healthy ordinary ownership is untouched.
-                let _ = engine.reset_timed(device);
-                engine.cancel_pending(device);
+                let _ = engine.reset_timed_capture_loss(device, self.fresh_live(device, now));
+                self.cancel_nondecisional(engine, device, now);
                 self.clean_at.remove(device);
                 self.observed_at.remove(device);
                 self.admitted.remove(device);
@@ -610,7 +647,7 @@ impl TurnController {
                         now,
                         None,
                     );
-                    engine.cancel_pending(device);
+                    self.cancel_nondecisional(engine, device, now);
                     self.admitted.remove(device);
                     self.requests.remove(device);
                     if diagnostic_timed {
@@ -648,7 +685,7 @@ impl TurnController {
                                 claimed.push((device.clone(), token));
                             } else {
                                 displays.release_capture(device, token);
-                                engine.cancel_pending(device);
+                                self.cancel_nondecisional(engine, device, now);
                                 self.admitted.remove(device);
                                 self.timing_outcome(
                                     device,
@@ -668,7 +705,7 @@ impl TurnController {
                                 }
                             }
                         } else {
-                            engine.cancel_pending(device);
+                            self.cancel_nondecisional(engine, device, now);
                             self.admitted.remove(device);
                             self.timing_outcome(
                                 device,
@@ -688,7 +725,7 @@ impl TurnController {
                             }
                         }
                     } else {
-                        engine.cancel_pending(device);
+                        self.cancel_nondecisional(engine, device, now);
                         self.admitted.remove(device);
                         self.timing_outcome(
                             device,
@@ -742,6 +779,23 @@ impl TurnController {
             },
         );
         outcome.control_failures.append(&mut early);
+        // AIDEV-NOTE: absolute TapHoldChords decision end D+10 (design §3.12). AFTER this turn's queued edges
+        // (a fresh pre-D up still classifies as a tap) and BEFORE any consume/advance, so no later Ready/claim/
+        // re-request can extend it. Fails closed with a typed TimingCancel, no output; the cue clears.
+        for device in &actors {
+            for control in engine.expire_tap_hold(device, Some(now)) {
+                diag::emit(
+                    Code::TimingCancel,
+                    Context {
+                        epoch: self.epochs.get(device).copied(),
+                        control,
+                        ..Default::default()
+                    },
+                    0,
+                    0,
+                );
+            }
+        }
         for (device, frontier) in &valid {
             self.applied.insert(device.clone(), *frontier);
         }
@@ -799,7 +853,7 @@ impl TurnController {
                     Some(token.evidence.observed_at),
                 );
             } else {
-                engine.cancel_pending(&device);
+                self.cancel_nondecisional(engine, &device, now);
                 self.clean_at.remove(&device);
                 self.admitted.remove(&device);
                 self.timing_outcome(
@@ -829,6 +883,17 @@ impl TurnController {
             self.requests.remove(&device);
         }
         drop(leases);
+        // AIDEV-NOTE: install the bounded lighting reservation [D-20, D+10) AFTER input/decision processing and
+        // BEFORE the State publishes feedback, so the periodic refresh cannot invalidate the D proof. Lifted as
+        // soon as no TapHoldChords gesture is pending (fired, released, cancelled).
+        let reservation_devices: Vec<_> = self.epochs.keys().cloned().collect();
+        for device in reservation_devices {
+            let window = engine.tap_hold_deadline(&device).and_then(|d| {
+                d.checked_sub(RESERVE_BEFORE)
+                    .map(|start| (start, d + DECISION))
+            });
+            displays.reserve_lighting(&device, window);
+        }
         outcome
     }
 
@@ -853,10 +918,21 @@ impl TurnController {
                 continue;
             };
             self.capture_sequence = sequence;
-            let not_before = engine
-                .next_hold_deadline(device)
-                .filter(|at| *at >= now && *at <= now + Duration::from_millis(10))
-                .unwrap_or(now);
+            // TapHoldChords decision proof: one request covering the absolute D (not_before = D, expiry D+10).
+            let (not_before, expires_at) = match engine.tap_hold_deadline(device) {
+                Some(d) if now >= d + DECISION => {
+                    self.capture_sequence -= 1;
+                    continue;
+                }
+                Some(d) if now + DECISION >= d => (d.max(now), d + DECISION),
+                _ => {
+                    let not_before = engine
+                        .next_hold_deadline(device)
+                        .filter(|at| *at >= now && *at <= now + Duration::from_millis(10))
+                        .unwrap_or(now);
+                    (not_before, not_before + Duration::from_millis(10))
+                }
+            };
             let request = CaptureRequest {
                 id: CaptureId {
                     actor: epoch.actor,
@@ -865,7 +941,7 @@ impl TurnController {
                 epoch,
                 requested_at: now,
                 not_before,
-                expires_at: not_before + Duration::from_millis(10),
+                expires_at,
             };
             if let Some(slot) = self.timing_slot(device) {
                 diag::timing::request(slot, request);
@@ -923,7 +999,7 @@ impl TurnController {
             });
             let mut edges: BTreeMap<String, (bool, bool)> = BTreeMap::new();
             let mut threshold_release = false;
-            for event in &record.batch.events {
+            for (index, event) in record.batch.events.iter().enumerate() {
                 if let DeviceEvent::Key { address, pressed } = event {
                     if address.device != record.device {
                         continue;
@@ -939,7 +1015,13 @@ impl TurnController {
                             flags.1 = true;
                         }
                     }
+                    // A known original up receipt classifies the release itself (tap only if < D; at/after D
+                    // never a tap and never a retroactive hold), so it is not processing-time ambiguous.
+                    let receipt_known = actor
+                        && self.controls.get(address).is_some_and(|c| c.two_chord)
+                        && record.batch.receipt(index).is_some();
                     if !pressed
+                        && !receipt_known
                         && engine.pending_deadline(address).is_some_and(|deadline| {
                             now >= deadline && previous.is_none_or(|at| at < deadline)
                         })
@@ -984,13 +1066,52 @@ impl TurnController {
                 || navigation_active
                 || threshold_release
                 || edges.values().any(|(down, up)| *down && *up);
+            // AIDEV-NOTE: TapHoldChords pending trust (enter-timing-forward design §1–2). On an Actor device a
+            // timed gesture is accepted/classified from the ordinary-trusted ordered prefix + fresh liveness +
+            // COMPLETE per-edge original receipts, independent of capture admission. Pending is not authority
+            // to fire a hold (that still needs the decision capture). Real faults/boundaries still cancel.
+            let timed_receipts_ok =
+                record
+                    .batch
+                    .events
+                    .iter()
+                    .enumerate()
+                    .all(|(i, event)| match event {
+                        DeviceEvent::Key { address, .. }
+                            if address.device == record.device
+                                && self.controls.get(address).is_some_and(|c| c.two_chord) =>
+                        {
+                            record.batch.receipt(i).is_some_and(|at| {
+                                at <= now && now.duration_since(at) <= ORDINARY_AGE
+                            })
+                        }
+                        _ => true,
+                    });
+            let pending_trusted = actor
+                && clean
+                && actor_turn.live.contains(&record.device)
+                && timed_receipts_ok
+                && downs_fresh
+                && !navigation_active
+                && !threshold_release
+                && !edges.values().any(|(down, up)| *down && *up)
+                && !self.episodes.contains_key(&record.device);
             if ambiguous {
-                engine.cancel_pending(&record.device);
+                if actor && pending_trusted {
+                    // Capture-admission ambiguity alone is non-decisional for healthy TapHoldChords; idle
+                    // ones are rearmed so a fresh later press works after a cancelled gesture.
+                    engine.cancel_pending_capture_miss(&record.device, true);
+                    engine.rearm_tap_hold(&record.device);
+                } else {
+                    engine.cancel_pending(&record.device);
+                }
             } else {
                 engine.rearm_device(&record.device);
                 trusted.insert(record.device.clone());
             }
-            for event in record.batch.events {
+            let key_receipts = record.batch.key_receipts.clone();
+            for (event_index, event) in record.batch.events.into_iter().enumerate() {
+                let edge_receipt = key_receipts.get(event_index).copied().flatten();
                 match event {
                     DeviceEvent::Reset { device } if device == record.device => {
                         if let Some(slot) = self.timing_slot(&device)
@@ -1102,6 +1223,11 @@ impl TurnController {
                         } else {
                             !ambiguous
                         };
+                        if actor && control.two_chord && !pending_trusted && pressed && !held {
+                            diag::current(Code::ControllerQuarantined, flags, reasons);
+                            engine.quarantine_down(&address);
+                            continue;
+                        }
                         if pressed
                             && !held
                             && !control.two_chord
@@ -1118,7 +1244,14 @@ impl TurnController {
                             engine.quarantine_down(&address);
                             continue;
                         }
-                        if let Err(error) = engine.event(&address, pressed, now) {
+                        // Timed controls on an Actor device classify from the edge's ORIGINAL receipt; an
+                        // untrusted prefix supplies no receipt (fail closed). Everything else is unchanged.
+                        let receipt = if actor && control.two_chord {
+                            edge_receipt.filter(|_| pending_trusted)
+                        } else {
+                            Some(now)
+                        };
+                        if let Err(error) = engine.event_at(&address, pressed, receipt, now) {
                             diag::current(Code::ControllerError, flags, reasons);
                             outcome.control_failures.push(ControlFailure {
                                 device: record.device.clone(),
