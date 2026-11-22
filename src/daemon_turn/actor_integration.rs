@@ -3870,8 +3870,15 @@ struct NativeLatencyRun {
     writes: Vec<(u64, String)>,
 }
 fn native_latency_run(held: u64, write_step_ms: u64) -> NativeLatencyRun {
+    native_latency_run_with_enter_cues(held, write_step_ms, true)
+}
+fn native_latency_run_with_enter_cues(
+    held: u64,
+    write_step_ms: u64,
+    enter_cues: bool,
+) -> NativeLatencyRun {
     let start = Instant::now();
-    let mut rig = rex_input_rig_with_config(start, enter_config(true));
+    let mut rig = rex_input_rig_with_config(start, enter_config(enter_cues));
     rig.start();
     for tick in 0..1000 {
         separated_tick(&mut rig, start, tick, 5);
@@ -3977,6 +3984,24 @@ fn native_latency_control_tap_posts_on_release() {
     assert!(
         run.posts[0].0 >= 120 && run.posts[0].0 < 120 + 60,
         "{run:?}"
+    );
+}
+
+#[test]
+#[ignore = "configuration assessment RED: remove only Enter cues, retain normal lighting and measured write latency"]
+fn native_latency_without_enter_cues_hold_reliable_with_periodic_lighting() {
+    let run = native_latency_run_with_enter_cues(1000, 30, false);
+    println!("[native-latency Enter-cues-off] {run:?}");
+    assert!(
+        run.writes
+            .iter()
+            .any(|(_, method)| method == "v.oai.thstatus"),
+        "periodic agent/mic lighting must remain enabled"
+    );
+    assert_eq!(
+        run.posts.iter().map(|p| p.1).collect::<Vec<_>>(),
+        [true, false],
+        "held Cmd+Enter must fire once without Enter cues: {run:?}"
     );
 }
 
