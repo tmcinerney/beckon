@@ -190,6 +190,23 @@ impl CreatorDriver {
     pub(crate) fn stop(&self) {
         self.actor.endpoint.stop();
     }
+    /// TEST-ONLY: each synchronous native HID write consumes `step` of (fake) wall time.
+    pub(crate) fn set_write_step(&self, step: Duration) {
+        self.io.write_step.set(step);
+    }
+    /// TEST-ONLY: number of HID reports written so far.
+    pub(crate) fn write_reports(&self) -> usize {
+        self.io.write_reports.get()
+    }
+    /// TEST-ONLY: methods of the completed RPC writes so far (decoded by the fake device).
+    pub(crate) fn written_methods(&self) -> Vec<String> {
+        self.io
+            .writes
+            .borrow()
+            .iter()
+            .map(|v| v["method"].as_str().unwrap_or("?").to_string())
+            .collect()
+    }
     pub(crate) fn set_read_step(&self, step: Duration) {
         self.io.read_step.set(step);
     }

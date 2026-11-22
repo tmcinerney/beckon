@@ -540,6 +540,10 @@ pub(super) struct Fake {
     pub(super) auto_status: Cell<bool>,
     pub(super) status_selector: Cell<(u16, u16)>,
     pub(super) read_step: Cell<Duration>,
+    /// TEST-ONLY: wall time one SYNCHRONOUS native write consumes. Production `HidDevice::write` is
+    /// hidapi `IOHIDDeviceSetReport`, documented by Apple to block until the report is issued; it never
+    /// returns Pending. Models a slow device-side output path without changing production code.
+    pub(super) write_step: Cell<Duration>,
     invalid_read_length: Cell<bool>,
     pub(super) failed_writes: Cell<usize>,
     pub(super) write_reports: Cell<usize>,
@@ -612,6 +616,7 @@ impl ReportIo for Device {
         } else if self.0.short_write.get() {
             Poll::Ready(Ok(report.len() - 1))
         } else {
+            self.0.time.set(self.0.time.get() + self.0.write_step.get());
             Poll::Ready(self.write(report))
         }
     }
@@ -693,6 +698,7 @@ impl Harness {
             auto_status: Cell::new(true),
             status_selector: Cell::new((1, 3)),
             read_step: Cell::new(Duration::ZERO),
+            write_step: Cell::new(Duration::ZERO),
             invalid_read_length: Cell::new(false),
             failed_writes: Cell::new(0),
             write_reports: Cell::new(0),

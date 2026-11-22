@@ -3845,6 +3845,166 @@ fn enter_final_hard_cancel_capture_reset_duplicate_down_held_no_hold() {
     hard_cancel_then_capture_history_reset("held", 500);
 }
 
+// ---- native-readiness bottleneck reproducer (reports/enter-native-readiness-bottleneck-plan.md) ----
+// Production `HidDevice::write` = hidapi `hid_write` -> `IOHIDDeviceSetReport` (Apple: "behaves synchronously and
+// will block until the report has been issued"). A lighting frame is several 64-byte reports (each RPC JSON chunked
+// at 61 bytes), so a frame write occupies the Actor thread for reports x per-report latency, with no reads meanwhile.
+// This models that latency on the REAL Actor/frontend/controller and records, per owner step, which Ready
+// predicate is false. It does not change production code.
+#[derive(Debug, Default)]
+#[allow(dead_code)] // `held`/`write_step_ms` are read via Debug output in RED/sweep diagnostics.
+struct NativeLatencyRun {
+    held: u64,
+    write_step_ms: u64,
+    posts: Vec<(u64, bool)>,
+    timing_cancels: usize,
+    capture_expired: usize,
+    ready_seen: usize,
+    empty_read_gaps: Vec<u64>,
+    max_owner_step_ms: u64,
+    reports_per_frame_max: usize,
+    /// Reports written from the press to D (the white-cue frame and any refresh): frame size in HID reports.
+    reports_press_to_d: usize,
+    blockers_after_d_minus_20: std::collections::BTreeMap<&'static str, usize>,
+    /// (rel ms, RPC method) of each completed write from the press on.
+    writes: Vec<(u64, String)>,
+}
+fn native_latency_run(held: u64, write_step_ms: u64) -> NativeLatencyRun {
+    let start = Instant::now();
+    let mut rig = rex_input_rig_with_config(start, enter_config(true));
+    rig.start();
+    for tick in 0..1000 {
+        separated_tick(&mut rig, start, tick, 5);
+    }
+    rig.owner.set_write_step(ms(write_step_ms));
+    let capture = diag::Capture::start();
+    let mut run = NativeLatencyRun {
+        held,
+        write_step_ms,
+        ..Default::default()
+    };
+    rig.owner.push_key(18, true);
+    let p = 1000u64;
+    let mut t = start + ms(p);
+    let end = start + ms(p + held + 400);
+    let mut next_main = t;
+    let mut released = false;
+    while t < end {
+        let rel = t.duration_since(start + ms(p)).as_millis() as u64;
+        if !released && rel >= held {
+            rig.owner.push_key(18, false);
+            released = true;
+        }
+        rig.clock.set(t);
+        let before_writes = rig.owner.write_reports();
+        let methods_before = rig.owner.written_methods().len();
+        rig.owner.step();
+        for m in rig.owner.written_methods().into_iter().skip(methods_before) {
+            run.writes.push((rel, m));
+        }
+        // A synchronous write advances the shared fake clock: the owner step really took this long.
+        let after = rig.clock.now();
+        run.max_owner_step_ms = run
+            .max_owner_step_ms
+            .max(after.duration_since(t).as_millis() as u64);
+        run.reports_per_frame_max = run
+            .reports_per_frame_max
+            .max(rig.owner.write_reports() - before_writes);
+        if rel < 300 {
+            run.reports_press_to_d += rig.owner.write_reports() - before_writes;
+        }
+        if (290..=310).contains(&rel) && rig.turns.requests.contains_key("creator-micro") {
+            for b in rig.owner.ready_blockers() {
+                *run.blockers_after_d_minus_20.entry(b).or_default() += 1;
+            }
+        }
+        t = after.max(t + ms(1));
+        if t >= next_main {
+            rig.clock.set(t);
+            rig.main();
+            if let Some(r) = rig.turns.requests.get("creator-micro")
+                && rig
+                    .displays
+                    .capture_evidence("creator-micro", r.id)
+                    .is_some()
+            {
+                run.ready_seen += 1;
+            }
+            for rec in capture.records() {
+                match rec.code {
+                    Code::TimingCancel => run.timing_cancels += 1,
+                    Code::CaptureExpired => run.capture_expired += 1,
+                    Code::EmptyReadGap => run.empty_read_gaps.push(rec.value),
+                    _ => {}
+                }
+            }
+            next_main = t + ms(5);
+        }
+        for (_, down) in rig.calls.borrow().iter().skip(run.posts.len()) {
+            run.posts.push((rel, *down));
+        }
+    }
+    stop_owner(&mut rig);
+    run
+}
+
+// RED (ignored so the suite stays green): with a slow synchronous native write (each 64-byte HID report blocks the
+// Actor; Apple: IOHIDDeviceSetReport "behaves synchronously and will block") the corrected hold never fires. At 30-40
+// ms/report this reproduces PID52639's shape: decision captures expire and a typed TimingCancel ends the hold.
+// At 60 ms it also reproduces the ~60 ms EmptyReadGap cadence. The per-report latency is a MODEL, not a measurement.
+#[test]
+#[ignore = "RED reproducer: synchronous native LED writes starve the decision capture (live PID52639)"]
+fn native_latency_red_hold_never_fires_with_slow_synchronous_writes() {
+    let run = native_latency_run(1000, 30);
+    println!("[native-latency hold] {run:?}");
+    assert_eq!(
+        run.posts.iter().map(|p| p.1).collect::<Vec<_>>(),
+        [true, false],
+        "hold fires once: {run:?}"
+    );
+}
+
+// Control: a short tap still posts on release under the same latency (taps never need a capture).
+#[test]
+fn native_latency_control_tap_posts_on_release() {
+    let run = native_latency_run(120, 5);
+    println!("[native-latency tap] {run:?}");
+    assert_eq!(
+        run.posts.iter().map(|p| p.1).collect::<Vec<_>>(),
+        [true, false],
+        "{run:?}"
+    );
+    assert!(
+        run.posts[0].0 >= 120 && run.posts[0].0 < 120 + 60,
+        "{run:?}"
+    );
+}
+
+#[test]
+#[ignore = "diagnostic, prints only"]
+fn native_latency_write_schedule() {
+    let run = native_latency_run(1000, 0);
+    println!("[writes] {:?}", run.writes);
+}
+
+#[test]
+#[ignore = "diagnostic sweep, prints only"]
+fn native_latency_sweep() {
+    for step in [0u64, 5, 10, 15, 20, 25, 30, 40, 60] {
+        let run = native_latency_run(1000, step);
+        println!(
+            "[sweep] write_step={step}ms posts={:?} cancels={} expired={} ready={} reports_press_to_D={} gaps={} blockers={:?}",
+            run.posts,
+            run.timing_cancels,
+            run.capture_expired,
+            run.ready_seen,
+            run.reports_press_to_d,
+            run.empty_read_gaps.len(),
+            run.blockers_after_d_minus_20
+        );
+    }
+}
+
 // Diagnostic matrix (ignored; prints only): pending cue on/off x LED write latency x periodic refresh.
 #[test]
 #[ignore = "diagnostic matrix, prints only"]
