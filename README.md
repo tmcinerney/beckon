@@ -38,10 +38,10 @@ validation, action semantics, permissions and upgrade checklist.
 beckon config check                 # offline validation; no device writes
 beckon keys                         # configured addresses, bindings and actions
 beckon daemon                       # normally run by Home Manager as beckond
-beckon bind --key key3               # run inside the intended agent terminal
+beckon bind --pane <id> --key key3   # use a verified pane or block ID
 beckon status
 beckon focus --key key3
-beckon release --key key3
+beckon release --key key3            # or --pane <id> [--session <scope>] or --all
 beckon preview --all-states --json   # render inspection; no device writes
 beckon config show                  # daemon's effective typed model over IPC
 beckon config theme status          # daemon writes only settings.toml
@@ -52,8 +52,16 @@ An omitted `--key` selects the first free configured binding. An already-bound
 agent keeps its key. A requested occupied key is never stolen. Binding ids are
 device-independent; several devices can navigate the same binding.
 
-Rex identity comes from the source's configured `REX_SESSION` / `REX_BLOCK`
-variables, so registration is block-level. `activate` and `focus` are direct argv
+Bind and pane-based release require a nonblank `--pane`. Add `--session` to
+narrow the search across configured sources. Every configured source must return
+its pane list to establish uniqueness; if sources share a pane ID in the same
+session, Beckon reports the ambiguity rather than choosing. Inherited variables
+such as `HERDR_PANE_ID`, `REX_SESSION` and `REX_BLOCK` do not select the target.
+Use a matching CLI and daemon: older daemons may treat a session-qualified request
+without a source as Herdr-only.
+
+Rex registration is block-level: use `beckon bind --pane <block-id> --session
+<session-id>` for a verified block. `activate` and `focus` are direct argv
 commands, not shell strings; `$BECKON_AGENT_SOURCE`, `$BECKON_AGENT_SCOPE`,
 `$BECKON_AGENT_ID`, `$BECKON_AGENT_STATE` and `$BECKON_AGENT_TITLE` are substituted.
 `${HOME}`/`~/` work in configured command paths, including the executable.

@@ -23,10 +23,8 @@ focus = [
   "focus", "-s", "$BECKON_AGENT_SCOPE", "$BECKON_AGENT_ID",
 ]
 
-# `beckon bind` inside a Rex terminal resolves its identity from these vars.
-# id_env is REX_BLOCK: bindings are block-level, so a press lands on the exact
-# pane. The explicit block target also avoids `rex window focus` falling back
-# to the daemon's inherited REX_BLOCK.
+# Legacy identity metadata; bind and pane-based release do not use these vars.
+# Use `beckon bind --pane <block-id> --session <session-id>` for a verified block.
 [identity]
 scope_env = "REX_SESSION"
 id_env = "REX_BLOCK"

@@ -4551,7 +4551,7 @@ fn io_diag_pre_write_snapshot_names_the_in_flight_command() {
 // Both observation points exist: with a 30 ms write, consecutive retained snapshots straddle the write call (one
 // taken before it, one after), so a consumer can pick the latest sample at or before a deadline.
 #[test]
-fn io_diag_snapshots_straddle_each_synchronous_write() {
+fn io_diag_readiness_cutoff_across_synchronous_write() {
     let gaps = std::cell::RefCell::new(vec![]);
     let (_recs, mut rig, _s, _c) = io_diag_run(120, 30, &|rel, rig: &mut Rig| {
         if (5..40).contains(&rel) {
@@ -4565,8 +4565,22 @@ fn io_diag_snapshots_straddle_each_synchronous_write() {
                 .diagnostic_readiness("creator-micro", now)
                 .unwrap();
             if let (Some(b), Some(a)) = (before, after) {
-                gaps.borrow_mut()
-                    .push(a.0.saturating_duration_since(b.0).as_millis());
+                let gap = a.0.saturating_duration_since(b.0);
+                gaps.borrow_mut().push(gap.as_millis());
+                if gap == ms(30) {
+                    let readiness = |cutoff| {
+                        rig.displays
+                            .diagnostic_readiness("creator-micro", cutoff)
+                            .unwrap()
+                    };
+                    assert_eq!(a.0, now, "latest of two eligible samples");
+                    assert_eq!(readiness(b.0), Some(b), "sample at cutoff is eligible");
+                    assert_eq!(
+                        readiness(b.0 - ms(1)),
+                        None,
+                        "both retained samples are after the cutoff"
+                    );
+                }
             }
         }
     });

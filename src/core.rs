@@ -333,9 +333,8 @@ impl<'a> BindingService<'a> {
             bail!("{}", pane_missing_message(pane));
         }
         let mut state = self.reconcile_panes(&panes)?;
-        // Implicit registration must be idempotent. A repeated `beckon bind`
-        // from the same pane keeps its current key; only an explicit --key can
-        // intentionally move it.
+        // First-free assignment must be idempotent. Rebinding the same pane
+        // keeps its current key; only an explicit --key can intentionally move it.
         if requested_key.is_none()
             && let Some(existing) = state.bindings.iter().find(|binding| binding.matches(pane))
         {

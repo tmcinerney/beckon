@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Write},
@@ -47,7 +47,7 @@ never sends keystrokes unless a chord action is explicitly configured or the\n\
 repeat-press confirmation action is explicitly enabled.",
     after_help = "AGENT WORKFLOW:\n\
   1. Run `beckon status` to inspect currently occupied keys.\n\
-  2. In the intended Rex terminal or Herdr pane, run `beckon bind --key key3`;\n\
+  2. Verify the intended pane ID, then run `beckon bind --pane <id> --key key3`;\n\
      omit --key only when first-free assignment is intended.\n\
   3. From any context, run `beckon release --key key3` to clear that key.\n\
 \n\
@@ -90,13 +90,13 @@ Normally Home Manager runs this as `beckond`; do not start a second copy unless\
 you are deliberately recovering or developing the service."
     )]
     Daemon,
-    /// Explicitly bind the current agent to a Beckon key. Run it in that terminal.
+    /// Bind an explicitly selected pane or block to a Beckon key.
     #[command(
         long_about = "Explicitly register one agent with one logical Beckon key.\n\
 \n\
-Run this inside the terminal being registered. `beckon` resolves the identity\n\
-from the source's configured environment: REX_SESSION + REX_BLOCK for Rex,\n\
-HERDR_PANE_ID for Herdr. From anywhere else, provide `--pane <id>`.\n\
+Provide a nonblank `--pane <id>` (a Herdr pane ID or Rex block ID). Beckon\n\
+searches across configured sources; add `--session` to narrow the search.\n\
+Inherited identity environment variables do not select the target.\n\
 \n\
 Specify a configured id, e.g. `--key key1`, to choose a key. Omitting --key uses the\n\
 first available key, except that an already-bound agent keeps its existing key.\n\
@@ -106,11 +106,12 @@ is not replaced: release it first with `beckon release --key key1`.\n\
 Run `beckon keys` to inspect physical mappings and their binding ids."
     )]
     Bind(BindArgs),
-    /// Clear a pane's Beckon binding. Defaults to $HERDR_PANE_ID; --key works from any pane.
+    /// Clear a Beckon binding by explicit pane or key, or clear all bindings.
     #[command(
-        long_about = "Remove a Beckon registration. Run this in the bound pane, provide\n\
-`--pane <pane-id>`, or use a configured `--key key1` from anywhere.\n\
-For a pane ID that exists in more than one Herdr session, add `--session`.\n\
+        long_about = "Remove a Beckon registration. Provide a nonblank `--pane <id>` and\n\
+optionally `--session` to narrow the search across configured sources. Inherited\n\
+identity environment variables do not select the target. Alternatively, use\n\
+a configured key (e.g. `--key key1`) or `--all` from anywhere.\n\
 This changes only the local Beckon binding and the pane's visible fkey token; it\n\
 does not close a pane or control an agent."
     )]
@@ -220,12 +221,22 @@ struct BindArgs {
 
 #[derive(Args)]
 struct PaneArgs {
+    /// Explicit pane or block ID. Required when targeting a pane.
     #[arg(long)]
     pane: Option<String>,
-    /// Herdr session owning the pane. Required only when the pane ID exists in
-    /// more than one session.
+    /// Session or source scope to search for the pane ID.
     #[arg(long)]
     session: Option<String>,
+}
+
+impl PaneArgs {
+    fn explicit_target(self) -> Result<(String, Option<String>)> {
+        let pane_id = self
+            .pane
+            .filter(|id| !id.trim().is_empty())
+            .context("an explicit nonblank --pane <id> is required")?;
+        Ok((pane_id, self.session))
+    }
 }
 
 #[derive(Args)]
@@ -386,13 +397,12 @@ fn main() -> Result<()> {
         }
         CommandLine::Daemon => daemon(),
         CommandLine::Bind(args) => {
-            let config = config::load()?;
-            let (source, session, pane_id) = bind_target(bind_identity(&config), &args.pane)?;
+            let (pane_id, session) = args.pane.explicit_target()?;
             client(Request::Bind {
                 pane_id,
                 session,
                 key: args.key,
-                source,
+                source: None,
             })
         }
         CommandLine::Release(args) if args.all => client(Request::ReleaseAll {}),
@@ -404,12 +414,11 @@ fn main() -> Result<()> {
                 client(Request::ReleaseKey { key })
             }
             None => {
-                let config = config::load()?;
-                let (source, session, pane_id) = bind_target(bind_identity(&config), &args.pane)?;
+                let (pane_id, session) = args.pane.explicit_target()?;
                 client(Request::ReleasePane {
                     pane_id,
                     session,
-                    source,
+                    source: None,
                 })
             }
         },
@@ -825,58 +834,6 @@ fn append_key_event(line: &str) -> Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
-fn current_pane(explicit: Option<String>) -> Result<String> {
-    explicit
-        .or_else(|| env::var("HERDR_PANE_ID").ok())
-        .context("no pane supplied; use --pane <PANE_ID> or run inside a Herdr pane")
-}
-
-/// Resolve `beckon bind` from a configured source's identity environment
-/// variables before falling back to Herdr's `HERDR_PANE_ID`. Rex terminals
-/// export `REX_SESSION` / `REX_BLOCK`, which are declared in `[sources]`.
-fn bind_identity(config: &config::Config) -> Option<AgentRef> {
-    config
-        .sources
-        .iter()
-        .map(|source| beckon::command_source::CommandSource::new(source.clone()))
-        .find_map(|source| AgentSource::current_identity(&source))
-}
-
-/// Resolve the pane a `bind`/`release` request targets.
-///
-/// An explicit `--pane` or `--session` always wins over a source's identity
-/// session and id, which can be stale when a terminal is recycled into a new
-/// session or block. The identity's source is a stable config id, so it is
-/// preserved on that path. With no identity None is the genuine Herdr fallback.
-/// Only when no explicit target is given do we fall back to the identity's
-/// whole reference, and then to `current_pane()` (HERDR_PANE_ID) as the last
-/// resort.
-///
-/// Returns `(source, session, pane_id)` for the daemon request.
-fn bind_target(
-    identity: Option<AgentRef>,
-    pane: &PaneArgs,
-) -> Result<(Option<String>, Option<String>, String)> {
-    if pane.pane.is_some() || pane.session.is_some() {
-        // Keep the identity's source (a config id) valid even when its session
-        // and pane id are stale. Without an identity, None is intentional.
-        let source = identity.as_ref().map(|identity| identity.source.clone());
-        return Ok((
-            source,
-            pane.session.clone(),
-            current_pane(pane.pane.clone())?,
-        ));
-    }
-    if let Some(identity) = identity {
-        return Ok((
-            Some(identity.source),
-            Some(identity.session),
-            identity.pane_id,
-        ));
-    }
-    Ok((None, None, current_pane(None)?))
-}
-
 fn socket_path() -> PathBuf {
     env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -1229,33 +1186,58 @@ fn dispatch_config_with_store<D: AgentSource>(
     }
 }
 
-/// Resolve a client-supplied pane reference. With an explicit `--session`, the
-/// source-qualified reference is built directly. Without both a session and a
-/// source, the pane ID is looked up across every live source, so a pane from a
-/// non-default integration is still found; the matched pane's own reference
-/// carries its real source. An ambiguous ID still asks for `--session`.
+/// Resolve a pane across live sources, optionally narrowed by session/scope.
+/// Older clients can still send a source-qualified reference.
 fn resolve_pane<D: AgentSource>(
     panes: &D,
     session: Option<String>,
     pane_id: &str,
     source: Option<&str>,
 ) -> Result<AgentRef> {
-    if let Some(session) = session {
-        return Ok(AgentRef::for_source(
-            source.unwrap_or(beckon::core::DEFAULT_SOURCE),
-            session,
-            pane_id,
-        ));
+    if let (Some(source), Some(session)) = (source, session.as_deref()) {
+        return Ok(AgentRef::for_source(source, session, pane_id));
     }
+    // A partial source listing cannot establish that an unqualified target is unique.
     let matches = panes
         .panes()?
         .into_iter()
-        .filter(|pane| pane.pane_id == pane_id && source.is_none_or(|source| pane.source == source))
+        .filter(|pane| {
+            pane.pane_id == pane_id
+                && source.is_none_or(|source| pane.source == source)
+                && session
+                    .as_ref()
+                    .is_none_or(|session| pane.session == *session)
+        })
         .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [] => bail!("pane {pane_id} no longer exists in any managed session"),
-        [pane] => Ok(pane.reference()),
-        many => {
+    match (matches.as_slice(), session.as_deref()) {
+        ([], Some(session)) => bail!("pane {pane_id} no longer exists in session {session}"),
+        ([], None) => bail!("pane {pane_id} no longer exists in any managed session"),
+        ([pane], _) => Ok(pane.reference()),
+        (many, session) => {
+            let mut sources_by_session = BTreeMap::<_, BTreeSet<_>>::new();
+            for pane in many {
+                sources_by_session
+                    .entry(pane.session.as_str())
+                    .or_default()
+                    .insert(pane.source.as_str());
+            }
+            let collisions = sources_by_session
+                .into_iter()
+                .filter(|(_, sources)| sources.len() > 1)
+                .map(|(session, sources)| {
+                    let names = sources.into_iter().collect::<Vec<_>>().join(", ");
+                    format!("session {session} (sources: {names})")
+                })
+                .collect::<Vec<_>>();
+            if !collisions.is_empty() {
+                let collisions = collisions.join("; ");
+                bail!(
+                    "pane {pane_id} is ambiguous across sources in {collisions}; --session cannot distinguish those matches"
+                );
+            }
+            if let Some(session) = session {
+                bail!("pane {pane_id} matches multiple agents in session {session}");
+            }
             let sessions = many
                 .iter()
                 .map(|pane| pane.session.as_str())
@@ -1350,13 +1332,16 @@ mod tests {
     fn binding_and_release_help_explain_explicit_registration() {
         let bind_help = help_for(&["bind"]);
         assert!(bind_help.contains("Beckon never auto-registers agents"));
-        assert!(bind_help.contains("REX_SESSION + REX_BLOCK"));
+        assert!(bind_help.contains("nonblank `--pane <id>`"));
+        assert!(bind_help.contains("Inherited identity environment variables"));
         assert!(bind_help.contains("--key key1"));
         assert!(bind_help.contains("release it first"));
 
         let release_help = help_for(&["release"]);
         assert!(release_help.contains("does not close a pane or control an agent"));
         assert!(release_help.contains("--session"));
+        assert!(release_help.contains("nonblank `--pane <id>`"));
+        assert!(release_help.contains("--all"));
     }
 
     #[test]
@@ -1393,11 +1378,13 @@ mod tests {
         pane_gone: bool,
         panes: Vec<beckon::core::Agent>,
         refreshes: Cell<usize>,
+        unavailable_source: Option<&'static str>,
     }
 
     impl AgentSource for RecordingDirectory {
         fn id(&self) -> &str {
-            beckon::core::DEFAULT_SOURCE
+            self.unavailable_source
+                .unwrap_or(beckon::core::DEFAULT_SOURCE)
         }
 
         fn refresh(&self) {
@@ -1405,6 +1392,9 @@ mod tests {
         }
 
         fn panes(&self) -> Result<Vec<beckon::core::Agent>> {
+            if let Some(source) = self.unavailable_source {
+                bail!("source {source} unavailable");
+            }
             Ok(self.panes.clone())
         }
 
@@ -1493,7 +1483,7 @@ mod tests {
             "{missing}"
         );
 
-        // An explicit session bypasses the search entirely.
+        // An explicit session narrows the search.
         assert_eq!(
             resolve_pane(&directory, Some("agent-workspace".into()), "w1:p1", None).unwrap(),
             AgentRef::new("agent-workspace", "w1:p1")
@@ -1698,35 +1688,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_pane_beats_a_stale_env_identity() {
-        let cli = Cli::try_parse_from(["beckon", "bind", "--pane", "block:good"]).unwrap();
-        let CommandLine::Bind(args) = cli.command else {
-            panic!("expected bind command");
-        };
-        // A resolved identity can be stale (e.g. identity env vars left over
-        // from a recycled terminal). An explicit --pane must win over its
-        // session/id, but the stable source id is preserved.
-        let stale_identity = AgentRef::for_source("rex", "session:X", "block:stale");
-        let (source, session, pane_id) = bind_target(Some(stale_identity), &args.pane).unwrap();
-        assert_eq!(pane_id, "block:good");
-        assert_eq!(source.as_deref(), Some("rex"));
-        assert_eq!(session, None);
-    }
-
-    #[test]
-    fn env_identity_is_used_only_without_an_explicit_target() {
-        let cli = Cli::try_parse_from(["beckon", "bind"]).unwrap();
-        let CommandLine::Bind(args) = cli.command else {
-            panic!("expected bind command");
-        };
-        let identity = AgentRef::for_source("rex", "session:X", "block:current");
-        let (source, session, pane_id) = bind_target(Some(identity), &args.pane).unwrap();
-        assert_eq!(pane_id, "block:current");
-        assert_eq!(source.as_deref(), Some("rex"));
-        assert_eq!(session.as_deref(), Some("session:X"));
-    }
-
-    #[test]
     fn parses_the_refresh_subcommand() {
         assert!(matches!(
             Cli::try_parse_from(["beckon", "refresh"]).unwrap().command,
@@ -1801,65 +1762,97 @@ mod tests {
     }
 
     #[test]
-    fn bind_full_path_resolves_non_default_source_with_no_identity() {
+    fn bind_and_release_resolve_non_default_source_with_or_without_session() {
         let _state = IsolatedState::new();
-        let directory = RecordingDirectory {
-            panes: vec![rex_pane("session:1", "block:x")],
-            ..Default::default()
-        };
-        // No identity env: bind_target keeps source = None, session = None.
-        // resolve_pane must still find the "rex" pane across all sources.
-        let pane_args = PaneArgs {
-            pane: Some("block:x".into()),
-            session: None,
-        };
-        let (source, session, pane_id) = bind_target(None, &pane_args).unwrap();
-        assert_eq!(source, None);
-        assert_eq!(session, None);
+        for (session, panes) in [
+            (None, vec![rex_pane("session:1", "block:x")]),
+            (
+                Some("session:1".to_owned()),
+                vec![
+                    pane("default", "block:x", false),
+                    rex_pane("session:1", "block:x"),
+                ],
+            ),
+        ] {
+            let directory = RecordingDirectory {
+                panes,
+                ..Default::default()
+            };
+            let bound = dispatch(
+                Request::Bind {
+                    pane_id: "block:x".into(),
+                    session: session.clone(),
+                    key: None,
+                    source: None,
+                },
+                &directory,
+            )
+            .unwrap();
+            assert_eq!(bound["changed"], json!(true));
+            assert_eq!(bound["key"], json!("f1"));
+            let state = JsonBindingStore::from_environment()
+                .load()
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.bindings[0].source, "rex");
 
-        let data = dispatch(
-            Request::Bind {
-                pane_id,
-                session,
-                key: None,
-                source,
-            },
-            &directory,
-        )
-        .unwrap();
-        assert_eq!(data["changed"], json!(true));
-        assert_eq!(data["key"], json!("f1"));
+            let released = dispatch(
+                Request::ReleasePane {
+                    pane_id: "block:x".into(),
+                    session,
+                    source: None,
+                },
+                &directory,
+            )
+            .unwrap();
+            assert_eq!(released["changed"], json!(true));
+            assert_eq!(released["session"], json!("session:1"));
+        }
     }
 
     #[test]
-    fn bind_full_path_resolves_non_default_source_with_identity_and_session() {
-        let _state = IsolatedState::new();
-        let directory = RecordingDirectory {
-            panes: vec![rex_pane("session:1", "block:x")],
+    fn same_session_target_in_multiple_sources_names_sources_without_session_retry() {
+        let mut directory = RecordingDirectory {
+            panes: vec![pane("shared", "x", false), rex_pane("shared", "x")],
             ..Default::default()
         };
-        // A stale identity still contributes its stable source id, and an
-        // explicit --session is honoured on the source-qualified path.
-        let identity = AgentRef::for_source("rex", "stale-scope", "block:old");
-        let pane_args = PaneArgs {
-            pane: Some("block:x".into()),
-            session: Some("session:1".into()),
-        };
-        let (source, session, pane_id) = bind_target(Some(identity), &pane_args).unwrap();
-        assert_eq!(source.as_deref(), Some("rex"));
-        assert_eq!(session.as_deref(), Some("session:1"));
+        for session in [None, Some("shared".into())] {
+            let error = resolve_pane(&directory, session, "x", None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("shared"), "{error}");
+            assert!(error.contains("herdr, rex"), "{error}");
+            assert!(!error.contains("retry with --session"), "{error}");
+        }
 
-        let data = dispatch(
-            Request::Bind {
-                pane_id,
-                session,
-                key: None,
-                source,
-            },
-            &directory,
-        )
-        .unwrap();
-        assert_eq!(data["changed"], json!(true));
-        assert_eq!(data["key"], json!("f1"));
+        // Another session with a unique match does not make the shared pair unique.
+        directory.panes.push(pane("unique", "x", false));
+        let error = resolve_pane(&directory, None, "x", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("herdr, rex"), "{error}");
+        assert!(!error.contains("retry with --session"), "{error}");
+        assert_eq!(
+            resolve_pane(&directory, Some("unique".into()), "x", None).unwrap(),
+            AgentRef::new("unique", "x")
+        );
+    }
+
+    #[test]
+    fn resolver_fails_closed_when_another_source_cannot_list_panes() {
+        let sources = beckon::source_set::SourceSet::new(vec![
+            Box::new(RecordingDirectory {
+                panes: vec![pane("shared", "x", false)],
+                ..Default::default()
+            }),
+            Box::new(RecordingDirectory {
+                unavailable_source: Some("rex"),
+                ..Default::default()
+            }),
+        ]);
+        for session in [None, Some("shared".into())] {
+            let error = resolve_pane(&sources, session, "x", None).unwrap_err();
+            assert_eq!(error.to_string(), "source rex unavailable");
+        }
     }
 }

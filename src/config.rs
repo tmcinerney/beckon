@@ -64,6 +64,7 @@ pub struct AgentSourceConfig {
     pub list: Vec<String>,
     pub focus: Vec<String>,
     pub activate: Vec<String>,
+    /// Optional source identity metadata; not used to target CLI mutations.
     pub identity: Option<SourceIdentity>,
     pub refresh_ms: u64,
 }

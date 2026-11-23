@@ -231,8 +231,8 @@ impl Endpoint {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
     }
-    /// DIAGNOSTIC ONLY: the latest retained readiness snapshot taken at or before `not_after` (else the oldest
-    /// retained one, still labelled by its own time). Never used for control.
+    /// DIAGNOSTIC ONLY: the latest retained readiness snapshot taken at or before `not_after`,
+    /// or `None` if neither qualifies. Never used for control.
     pub(crate) fn diagnostic_snapshot(
         &self,
         not_after: Instant,
@@ -248,9 +248,7 @@ impl Endpoint {
         let [older, newer] = s.diag_ready;
         Ok(newer
             .filter(|r| r.at <= not_after)
-            .or(older.filter(|r| r.at <= not_after))
-            .or(older)
-            .or(newer))
+            .or(older.filter(|r| r.at <= not_after)))
     }
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -1830,7 +1828,11 @@ impl Actor {
                     ))
                 })
                 .filter(|(_, l)| *l > 0);
-            if let (Some(error), Some(req)) = (value.get("error"), self.required.as_ref())
+            let eligible_reply = value.get("m").is_none()
+                && value.get("method").is_none_or(|m| m == "device.status");
+            let error = value.get("error");
+            if eligible_reply
+                && let (Some(error), Some(req)) = (error, self.required.as_ref())
                 && diag::enabled()
             {
                 let frontier = self.endpoint.shared.try_lock().ok().map(|s| s.frontier);
@@ -1850,11 +1852,7 @@ impl Actor {
                     ],
                 );
             }
-            if value.get("error").is_some()
-                || value.get("m").is_some()
-                || value.get("method").is_some_and(|m| m != "device.status")
-                || selector.is_none()
-            {
+            if !eligible_reply || error.is_some() || selector.is_none() {
                 self.input_fault(Code::BadStatusReply, frame.observed_at, 0);
                 return;
             }

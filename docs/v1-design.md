@@ -566,8 +566,9 @@ error, and it does not silently enable anything.
 - **Session-level binding was found too coarse** (a session has 6-11 blocks).
   As of 2026-11-12 the Rex adapter emits one record **per block**: `scope` is
   `REX_SESSION`, `id` is `REX_BLOCK`, and `focus` is
-  `rex focus -s "$BECKON_AGENT_SCOPE" "$BECKON_AGENT_ID"`. `beckon bind` inside
-  a Rex terminal therefore resolves the exact pane. A session-level aggregate
+  `rex focus -s "$BECKON_AGENT_SCOPE" "$BECKON_AGENT_ID"`. Bind a verified block
+  with `beckon bind --pane <block-id> --session <session-id>`; inherited identity
+  does not select the target. A session-level aggregate
   key remains expressible as a separate source if wanted later; the two are not
   mutually exclusive.
 - **Agent vs terminal colouring** is a declared `kind` plus a declared neutral

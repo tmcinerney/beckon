@@ -1454,6 +1454,191 @@ fn daemon_turn_actor_barrier_actual_owner_keeps_mic_release_ahead_of_stalled_job
     cleanup(root);
 }
 #[test]
+fn daemon_pane_resolution_requires_its_own_complete_refresh() {
+    use beckon::{core::BindingState, source_jobs::SourceExecutor};
+    use serde_json::{Value, json};
+
+    #[derive(Default)]
+    struct Ledger {
+        state: RefCell<Option<BindingState>>,
+        saves: Cell<usize>,
+    }
+    impl BindingStore for Ledger {
+        fn load(&self) -> Result<Option<BindingState>> {
+            Ok(self.state.borrow().clone())
+        }
+        fn save(&self, state: &BindingState) -> Result<()> {
+            self.saves.set(self.saves.get() + 1);
+            self.state.replace(Some(state.clone()));
+            Ok(())
+        }
+    }
+
+    let (root, mut config) = fixture_config("explicit-pane-cohort");
+    let ready = root.join("second-source-ready");
+    let first_failed = root.join("first-source-failed");
+    config.bindings = vec!["key1".into()];
+    for (id, script) in [
+        (
+            "first",
+            r#"test ! -f "$2" && printf '%s\n' '[{"scope":"shared","id":"x","state":"idle"}]'"#,
+        ),
+        ("second", r#"test -f "$1" && printf '[]\n'"#),
+    ] {
+        config.sources.push(beckon::config::AgentSourceConfig {
+            id: id.into(),
+            list: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+                "fixture".into(),
+                ready.to_str().unwrap().into(),
+                first_failed.to_str().unwrap().into(),
+            ],
+            focus: vec![],
+            activate: vec![],
+            identity: None,
+            refresh_ms: 1000,
+        });
+    }
+    assert!(!config.herdr.enabled, "no live discovery in this fixture");
+    let jobs = SourceJobs::spawn(|| {
+        let mut executor = SourceExecutor::default();
+        move |work, deadline| {
+            executor
+                .execute(work, deadline)
+                .map_err(|err| format!("{err:#}"))
+        }
+    })
+    .unwrap();
+    let mut state = State::new(
+        config,
+        Switches::new(&[], Poster).unwrap(),
+        DisplaySet::default(),
+        jobs,
+        Ledger::default(),
+    )
+    .unwrap();
+    let mut request = |wire: Value| {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let at = Instant::now();
+        let peer = state.peers.admit_unix(server, at).unwrap();
+        writeln!(client, "{wire}").unwrap();
+        let incoming = state.peers.poll(at).unwrap();
+        assert_eq!(incoming.id, peer);
+        state
+            .request(peer, serde_json::from_slice(&incoming.bytes).unwrap(), at)
+            .unwrap();
+        assert!(state.pending.is_some(), "must use the async mutation path");
+        while state.pending.is_some() {
+            assert!(at.elapsed() < Duration::from_secs(5));
+            state.complete(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        client.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 4096];
+        while !bytes.ends_with(b"\n") {
+            assert!(at.elapsed() < Duration::from_secs(5));
+            state.peers.poll(Instant::now());
+            match client.read(&mut buffer) {
+                Ok(0) => panic!("peer closed without a complete reply"),
+                Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now()
+                }
+                Err(error) => panic!("read fixture reply: {error}"),
+            }
+        }
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            state
+                .sources
+                .observations()
+                .iter()
+                .all(|row| !row.listing_complete)
+        );
+        let ledger = state.store.state.borrow().clone();
+        (reply, ledger, state.store.saves.get())
+    };
+
+    let mut expected_ledger = None;
+    let mut expected_saves = 0;
+    for session in [Value::Null, json!("shared")] {
+        let bind = json!({"op":"bind", "pane_id":"x", "session":session});
+        let release = json!({"op":"release_pane", "pane_id":"x", "session":session});
+        let (reply, before, saves_before) = request(bind.clone());
+        assert_eq!(reply["type"], "error", "partial bind: {reply}");
+        assert!(
+            reply["message"].as_str().unwrap().contains("second"),
+            "{reply}"
+        );
+        assert_eq!(before, expected_ledger);
+        assert_eq!(saves_before, expected_saves);
+
+        std::fs::write(&ready, []).unwrap();
+        let (reply, bound, saves_bound) = request(bind);
+        assert_eq!(reply["type"], "ok", "complete bind: {reply}");
+        assert_eq!(bound.as_ref().unwrap().bindings[0].source, "first");
+        assert!(saves_bound > saves_before);
+
+        std::fs::remove_file(&ready).unwrap();
+        let (reply, still_bound, saves_after) = request(release.clone());
+        assert_eq!(reply["type"], "error", "partial release: {reply}");
+        assert_eq!(still_bound, bound);
+        assert_eq!(saves_after, saves_bound);
+
+        std::fs::write(&ready, []).unwrap();
+        let (reply, released, saves) = request(release);
+        assert_eq!(reply["data"]["changed"], true, "complete release: {reply}");
+        assert!(released.as_ref().unwrap().bindings.is_empty());
+        (expected_ledger, expected_saves) = (released, saves);
+        std::fs::remove_file(&ready).unwrap();
+    }
+    // Session-less qualification narrows the required cohort to the requested
+    // source, but still needs a fresh listing to resolve the session.
+    let qualified_bind = json!({"op":"bind", "pane_id":"x", "source":"first"});
+    let qualified_release = json!({"op":"release_pane", "pane_id":"x", "source":"first"});
+    let (reply, bound, saves_bound) = request(qualified_bind.clone());
+    assert_eq!(reply["data"]["session"], "shared", "{reply}");
+    std::fs::write(&ready, []).unwrap();
+    std::fs::write(&first_failed, []).unwrap();
+    for wire in [qualified_release.clone(), qualified_bind] {
+        let (reply, ledger, saves) = request(wire);
+        assert_eq!(reply["type"], "error", "{reply}");
+        assert!(
+            reply["message"]
+                .as_str()
+                .unwrap()
+                .contains("source first did not return a complete listing"),
+            "{reply}"
+        );
+        assert_eq!(ledger, bound);
+        assert_eq!(saves, saves_bound);
+    }
+    std::fs::remove_file(&first_failed).unwrap();
+    std::fs::remove_file(&ready).unwrap();
+    let (reply, _, _) = request(qualified_release);
+    assert_eq!(reply["data"]["changed"], true, "{reply}");
+
+    for release in [
+        json!({"op":"release_pane", "pane_id":"x", "session":"shared", "source":"first"}),
+        json!({"op":"release_key", "key":"key1"}),
+        json!({"op":"release_all"}),
+    ] {
+        let (reply, _, _) = request(
+            json!({"op":"bind", "pane_id":"x", "session":"shared", "source":"first", "key":"key1"}),
+        );
+        assert_eq!(reply["type"], "ok", "source-qualified bind: {reply}");
+        let (reply, ledger, _) = request(release);
+        assert_eq!(reply["type"], "ok", "{reply}");
+        assert!(ledger.unwrap().bindings.is_empty());
+    }
+    drop(state);
+    cleanup(root);
+}
+
+#[test]
 fn daemon_staged_mutation_expired_client_never_saves_or_replays() {
     let (root, config) = fixture_config("expired-mutation");
     let jobs =

@@ -34,6 +34,9 @@ pub struct SourceObservation {
     /// Only a validated full command-list cohort can establish this proof.
     /// Other producers retain None; this is not serialized runtime health.
     pub complete_since: Option<Instant>,
+    /// The refresh worker listed this whole source successfully. Mutation
+    /// dispatch must read this from its own job result, not from the cache.
+    pub listing_complete: bool,
 }
 impl SourceObservation {
     pub fn unknown(id: impl Into<String>) -> Self {
@@ -46,6 +49,7 @@ impl SourceObservation {
             observed_sessions: BTreeSet::new(),
             agents: Vec::new(),
             complete_since: None,
+            listing_complete: false,
         }
     }
 }

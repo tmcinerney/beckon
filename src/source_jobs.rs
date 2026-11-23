@@ -51,6 +51,7 @@ impl CachedSources {
                 .unwrap();
             source.availability = SourceAvailability::Unavailable;
             source.complete_since = None;
+            source.listing_complete = false;
             source.observed_at = Some(at);
             source.observed_sessions.clear();
             source.last_failure = Some(TypedFailure {
@@ -69,6 +70,8 @@ impl CachedSources {
     }
     pub fn apply(&mut self, mut observations: Vec<SourceObservation>) {
         for source in &mut observations {
+            // Mutation authority belongs to the originating refresh result only.
+            source.listing_complete = false;
             if let Some(previous) = self.observations.iter().find(|old| old.id == source.id) {
                 for old in &previous.agents {
                     if !source.observed_sessions.contains(&old.agent.session)
@@ -245,14 +248,16 @@ impl SourceExecutor {
                 })
             {
                 observation.complete_since = Some(query_started_at);
+                observation.listing_complete = true;
             }
             observations.push(observation);
         }
         if config.herdr.enabled {
             let mut observation = SourceObservation::unknown(crate::core::DEFAULT_SOURCE);
-            let sessions = crate::herdr::discover_sessions(
+            let (sessions, all_sessions_discovered) = crate::herdr::discover_refresh_sessions(
                 config.herdr.socket.as_deref(),
                 config.herdr.allowed_sessions(),
+                deadline,
             );
             let paths: BTreeSet<_> = sessions
                 .iter()
@@ -316,6 +321,9 @@ impl SourceExecutor {
                 observation.availability = SourceAvailability::Unavailable;
                 observation.last_failure = Some(failure(DiagnosticCode::SourceSnapshotInvalid));
             }
+            observation.listing_complete = all_sessions_discovered
+                && observation.availability == SourceAvailability::Available
+                && Instant::now() < deadline;
             observations.push(observation);
         }
         Ok(SourceResult::Refreshed(observations))

@@ -648,7 +648,45 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
                     let SourceResult::Refreshed(observations) = result? else {
                         bail!("unexpected source result");
                     };
+                    // AIDEV-NOTE: only this job's evidence can prove uniqueness;
+                    // the merged cache intentionally retains partial observations.
+                    let listed = |id: &str| {
+                        observations
+                            .iter()
+                            .any(|source| source.id == id && source.listing_complete)
+                    };
+                    let incomplete = match &request {
+                        Request::Bind { source: None, .. }
+                        | Request::ReleasePane { source: None, .. } => self
+                            .config
+                            .sources
+                            .iter()
+                            .map(|source| source.id.as_str())
+                            .chain(
+                                self.config
+                                    .herdr
+                                    .enabled
+                                    .then_some(beckon::core::DEFAULT_SOURCE),
+                            )
+                            .find(|id| !listed(id)),
+                        Request::Bind {
+                            source: Some(id),
+                            session: None,
+                            ..
+                        }
+                        | Request::ReleasePane {
+                            source: Some(id),
+                            session: None,
+                            ..
+                        } => (!listed(id)).then_some(id.as_str()),
+                        _ => None,
+                    };
                     self.sources.apply(observations);
+                    if let Some(source) = incomplete {
+                        bail!(
+                            "cannot resolve pane: source {source} did not return a complete listing"
+                        );
+                    }
                     if matches!(request, Request::Refresh {}) {
                         return Ok(serde_json::json!({"refreshed":true}));
                     }

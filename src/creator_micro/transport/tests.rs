@@ -50,6 +50,59 @@ fn io_diag_initial_status_keeps_original_identity_across_revision_change() {
     }
 }
 
+fn status_error_codes(mut reply: Value) -> Vec<Code> {
+    let capture = diag::Capture::start();
+    let mut h = Harness::new();
+    h.io.auto_status.set(false);
+    h.display.start_transport().unwrap();
+    h.step();
+    let id =
+        h.io.writes
+            .borrow()
+            .iter()
+            .find(|request| request["method"] == "device.status")
+            .and_then(|request| request["id"].as_i64())
+            .expect("fake device received a status request");
+    reply["id"] = json!(id);
+    reply["error"] = json!({"code": -42});
+    feed(&h, reply);
+    h.step();
+    capture
+        .records()
+        .into_iter()
+        .filter_map(|record| match record.code {
+            Code::DeviceReplyError | Code::BadStatusReply => Some(record.code),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn io_diag_status_error_with_wrong_method_is_only_a_bad_status_reply() {
+    assert_eq!(
+        status_error_codes(json!({"method": "v.oai.rgbcfg"})),
+        [Code::BadStatusReply],
+    );
+}
+
+#[test]
+fn io_diag_status_error_with_notification_envelope_is_only_a_bad_status_reply() {
+    assert_eq!(
+        status_error_codes(json!({"m": "kb.pl", "method": "device.status"})),
+        [Code::BadStatusReply],
+    );
+}
+
+#[test]
+fn io_diag_status_error_in_eligible_reply_is_attributed_before_the_fault() {
+    for reply in [json!({}), json!({"method": "device.status"})] {
+        assert_eq!(
+            status_error_codes(reply),
+            [Code::DeviceReplyError, Code::BadStatusReply],
+        );
+    }
+}
+
 #[test]
 fn diagnostics_actual_actor_frontend_receipt_and_read_fault_are_distinct() {
     use crate::input_diagnostics::{Capture, Code};

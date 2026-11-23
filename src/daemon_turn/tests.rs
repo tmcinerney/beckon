@@ -79,8 +79,12 @@ thread_local! {
     static READINESS: RefCell<Option<crate::display::DiagnosticReadiness>> = const { RefCell::new(None) };
 }
 impl DisplaySink for Actor {
-    fn diagnostic_readiness(&self, _not_after: Instant) -> crate::display::DiagnosticReadiness {
-        READINESS.with(|r| *r.borrow()).unwrap_or(Ok(None))
+    fn diagnostic_readiness(&self, not_after: Instant) -> crate::display::DiagnosticReadiness {
+        let readiness = READINESS.with(|r| *r.borrow()).unwrap_or(Ok(None));
+        if let Ok(Some((at, ..))) = readiness {
+            assert!(at <= not_after, "scripted snapshot is after the cutoff");
+        }
+        readiness
     }
     fn id(&self) -> &str {
         "pad"
@@ -502,13 +506,13 @@ fn daemon_turn_actor_barrier_claim_consume_advance_release_and_busy_never_falls_
 
 // ---- CaptureMiss controller contract (fake owner; enter-native-io-diagnostics) ----
 fn miss_run(
+    start: Instant,
     readiness: Option<crate::display::DiagnosticReadiness>,
     silent: bool,
 ) -> Vec<crate::input_diagnostics::Record> {
     use crate::input_diagnostics as diag;
     READINESS.with(|r| *r.borrow_mut() = readiness);
     let cfg=DeviceConfig{id:"pad".into(),path:"pad.toml".into(),definition:toml::from_str("adapter='test'\n[keys.send]\nmembers=['pad:18']\naction='send'\n[actions.send]\nkind='tap-hold-chords'\ntap_keys=['enter']\nhold_keys=['shift','enter']\nhold_ms=300").unwrap()};
-    let start = Instant::now();
     let capture = diag::Capture::start();
     let at = Rc::new(Cell::new(start));
     let calls = Rc::new(RefCell::new(Vec::new()));
@@ -555,9 +559,11 @@ fn capture_miss_controller_contract_decision_only_and_unknowns_are_explicit() {
         connection: 1,
         selector: 1,
     };
-    let now = Instant::now() + Duration::from_secs(3600);
+    let start = Instant::now();
+    // The silent owner's press is at +5 ms, then D is +305 ms and expiry is +315 ms.
+    let expires_at = start + Duration::from_millis(315);
     // Silent owner: background leases expire every turn, but exactly ONE miss (the decision request).
-    let m = miss_run(None, true);
+    let m = miss_run(start, None, true);
     assert_eq!(m.len(), 1, "decision request only: {m:?}");
     assert_eq!(
         m[0].flags,
@@ -567,11 +573,13 @@ fn capture_miss_controller_contract_decision_only_and_unknowns_are_explicit() {
     assert!(m[0].extra[0].is_some() && m[0].extra[1].is_none() && m[0].extra[2].is_none());
     // Lock busy.
     let m = miss_run(
+        start,
         Some(Err(crate::display::DiagnosticReadinessError::LockBusy)),
         true,
     );
     assert_eq!(m[0].flags, miss::UNKNOWN | miss::LOCK_BUSY);
     let m = miss_run(
+        start,
         Some(Err(crate::display::DiagnosticReadinessError::Unavailable)),
         true,
     );
@@ -586,7 +594,14 @@ fn capture_miss_controller_contract_decision_only_and_unknowns_are_explicit() {
         ..epoch
     };
     let m = miss_run(
-        Some(Ok(Some((now, other, 4, miss::OUTPUT_INFLIGHT, None)))),
+        start,
+        Some(Ok(Some((
+            expires_at,
+            other,
+            4,
+            miss::OUTPUT_INFLIGHT,
+            None,
+        )))),
         true,
     );
     assert_eq!(
@@ -596,7 +611,8 @@ fn capture_miss_controller_contract_decision_only_and_unknowns_are_explicit() {
     );
     // Same epoch, no exhausted read inside the ORIGINAL request bounds.
     let m = miss_run(
-        Some(Ok(Some((now, epoch, 4, miss::JOB_INFLIGHT, None)))),
+        start,
+        Some(Ok(Some((expires_at, epoch, 4, miss::JOB_INFLIGHT, None)))),
         true,
     );
     assert_eq!(
@@ -604,11 +620,15 @@ fn capture_miss_controller_contract_decision_only_and_unknowns_are_explicit() {
         miss::JOB_INFLIGHT | miss::NO_EXHAUSTED_READ_IN_WINDOW,
         "{m:?}"
     );
-    // Exhausted read long after the window (delivery-time) does not count as coverage.
-    let m = miss_run(Some(Ok(Some((now, epoch, 4, 0, Some(now))))), true);
+    // The snapshot at expiry is eligible, but an exhausted read at expiry does not count as coverage.
+    let m = miss_run(
+        start,
+        Some(Ok(Some((expires_at, epoch, 4, 0, Some(expires_at))))),
+        true,
+    );
     assert_eq!(m[0].flags, miss::NO_EXHAUSTED_READ_IN_WINDOW, "{m:?}");
     // Not silent: captures are consumed, the hold fires, no miss at all.
-    assert!(miss_run(None, false).is_empty());
+    assert!(miss_run(start, None, false).is_empty());
 }
 
 #[test]

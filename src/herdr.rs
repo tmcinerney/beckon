@@ -9,6 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use anyhow::{Context, Result, bail};
@@ -115,6 +116,133 @@ fn collect_session_candidates(
     named.sort_by(|left, right| left.name.cmp(&right.name));
     sessions.extend(named);
     sessions
+}
+
+pub(crate) fn discover_refresh_sessions(
+    configured_socket: Option<&Path>,
+    allowed: Option<&[String]>,
+    deadline: Instant,
+) -> (Vec<HerdrSession>, bool) {
+    discover_refresh_sessions_at(
+        env::var_os("BECKON_HERDR_SOCKET").map(PathBuf::from),
+        configured_socket,
+        &default_socket_path(),
+        &sessions_dir_path(),
+        allowed,
+        deadline,
+    )
+}
+
+/// Return the usable sessions and, separately, whether discovery omitted any
+/// candidate. Read projections may use the former; pane resolution needs both.
+fn discover_refresh_sessions_at(
+    pinned: Option<PathBuf>,
+    configured_socket: Option<&Path>,
+    default_socket: &Path,
+    sessions_dir: &Path,
+    allowed: Option<&[String]>,
+    deadline: Instant,
+) -> (Vec<HerdrSession>, bool) {
+    if let Some(socket_path) = pinned {
+        // The override replaces the entire discovery scope, including any
+        // allowlist. The listing RPC itself must succeed on this exact socket.
+        return (
+            vec![HerdrSession {
+                name: DEFAULT_SESSION.into(),
+                socket_path,
+            }],
+            Instant::now() < deadline,
+        );
+    }
+
+    const MAX_ENTRIES: usize = 1024;
+    const MAX_SESSIONS: usize = 256;
+    let permits = |name: &str| allowed.is_none_or(|names| names.iter().any(|item| item == name));
+    let mut candidates = Vec::new();
+    let mut complete = true;
+    if permits(DEFAULT_SESSION) {
+        let path = configured_socket.unwrap_or(default_socket);
+        match fs::symlink_metadata(path) {
+            Ok(_) => candidates.push(HerdrSession {
+                name: DEFAULT_SESSION.into(),
+                socket_path: path.to_path_buf(),
+            }),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && configured_socket.is_none()
+                    && allowed.is_none() => {}
+            Err(_) => complete = false,
+        }
+    }
+    if allowed.is_none_or(|names| names.iter().any(|name| name != DEFAULT_SESSION)) {
+        match fs::read_dir(sessions_dir) {
+            Ok(entries) => {
+                for (index, entry) in entries.enumerate() {
+                    if index >= MAX_ENTRIES || Instant::now() >= deadline {
+                        complete = false;
+                        break;
+                    }
+                    let Ok(entry) = entry else {
+                        complete = false;
+                        continue;
+                    };
+                    let name = entry.file_name();
+                    if name == DEFAULT_SESSION || name.to_str().is_some_and(|name| !permits(name)) {
+                        continue;
+                    }
+                    let socket_path = entry.path().join("herdr.sock");
+                    match fs::symlink_metadata(&socket_path) {
+                        Ok(_) => {
+                            let Some(name) = name.to_str() else {
+                                complete = false;
+                                continue;
+                            };
+                            if candidates.len() >= MAX_SESSIONS {
+                                complete = false;
+                                break;
+                            }
+                            candidates.push(HerdrSession {
+                                name: name.into(),
+                                socket_path,
+                            });
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound
+                                || error.kind() == std::io::ErrorKind::NotADirectory => {}
+                        Err(_) => complete = false,
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => complete = false,
+        }
+    }
+    if candidates
+        .first()
+        .is_some_and(|entry| entry.name == DEFAULT_SESSION)
+    {
+        candidates[1..].sort_by(|left, right| left.name.cmp(&right.name));
+    } else {
+        candidates.sort_by(|left, right| left.name.cmp(&right.name));
+    }
+    let mut sessions = Vec::new();
+    for candidate in candidates {
+        if Instant::now() >= deadline {
+            complete = false;
+            break;
+        }
+        if crate::process_job::with_deadline(deadline, || socket_is_live(&candidate.socket_path)) {
+            sessions.push(candidate);
+        } else {
+            complete = false;
+        }
+    }
+    complete &= allowed.is_none_or(|names| {
+        names
+            .iter()
+            .all(|name| sessions.iter().any(|session| &session.name == name))
+    }) && Instant::now() < deadline;
+    (sessions, complete)
 }
 
 fn socket_is_live(path: &Path) -> bool {
@@ -611,6 +739,65 @@ mod tests {
             session_arguments("agent-workspace"),
             ["--session", "agent-workspace"]
         );
+    }
+
+    #[test]
+    fn refresh_discovery_keeps_dead_auto_candidate_as_incomplete_evidence() {
+        let root = unique_temp_path("rd");
+        let sessions_dir = root.join("s");
+        let default = root.join("default.sock");
+        let live_dir = sessions_dir.join("a");
+        let dead_dir = sessions_dir.join("b");
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::create_dir_all(&dead_dir).unwrap();
+        let live_path = live_dir.join("herdr.sock");
+        let dead_path = dead_dir.join("herdr.sock");
+        let live = UnixListener::bind(&live_path).unwrap();
+        drop(UnixListener::bind(&dead_path).unwrap());
+        let scan = |pinned, allowed: Option<&[String]>| {
+            discover_refresh_sessions_at(
+                pinned,
+                None,
+                &default,
+                &sessions_dir,
+                allowed,
+                Instant::now() + std::time::Duration::from_secs(2),
+            )
+        };
+
+        let (sessions, complete) = scan(None, None);
+        assert_eq!(
+            sessions,
+            [HerdrSession {
+                name: "a".into(),
+                socket_path: live_path.clone()
+            }]
+        );
+        assert!(!complete, "a dead discovered candidate cannot be ruled out");
+        let (sessions, complete) = scan(Some(live_path.clone()), Some(&["b".into()]));
+        assert!(
+            complete,
+            "the pin replaces discovery scope, not listing success"
+        );
+        assert_eq!(
+            sessions,
+            [HerdrSession {
+                name: DEFAULT_SESSION.into(),
+                socket_path: live_path
+            }]
+        );
+
+        fs::remove_file(dead_path).unwrap();
+        let (sessions, complete) = scan(None, None);
+        assert!(
+            complete,
+            "auto needs no allowlist when all candidates are accounted for"
+        );
+        assert_eq!(sessions.len(), 1);
+        let (_, complete) = scan(None, Some(&["a".into(), "b".into()]));
+        assert!(!complete, "a named but absent session is still required");
+        drop(live);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
