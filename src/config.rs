@@ -439,6 +439,7 @@ impl Config {
         }
         let mut outputs = BTreeSet::new();
         let mut hardware = BTreeSet::new();
+        let mut inputkit_serials = BTreeSet::new();
         for device in &self.devices {
             device
                 .validate(&self.bindings)
@@ -446,9 +447,9 @@ impl Config {
             device::require(
                 "adapter",
                 &device.definition.adapter,
-                ["creator-micro", "hotkeys", "glove80"].into_iter(),
+                ["creator-micro", "hotkeys", "glove80", "inputkit"].into_iter(),
             )?;
-            if device.definition.adapter != "hotkeys"
+            if !matches!(device.definition.adapter.as_str(), "hotkeys" | "inputkit")
                 && !hardware.insert(&device.definition.adapter)
             {
                 bail!(
@@ -461,8 +462,19 @@ impl Config {
                     .with_context(|| format!("{}", device.path.display()))?,
                 "hotkeys" | "glove80" => crate::input::validate_device(device)
                     .with_context(|| format!("{}", device.path.display()))?,
+                "inputkit" => {
+                    crate::inputkit::validate_device(device)
+                        .with_context(|| format!("{}", device.path.display()))?;
+                    let opts = crate::inputkit::options(device)?;
+                    if !inputkit_serials.insert(opts.serial) {
+                        bail!(
+                            "{}: duplicate inputkit serial number across devices",
+                            device.path.display()
+                        );
+                    }
+                }
                 other => bail!(
-                    "{}: unknown adapter {other:?}; available: creator-micro, hotkeys, glove80",
+                    "{}: unknown adapter {other:?}; available: creator-micro, hotkeys, glove80, inputkit",
                     device.path.display()
                 ),
             }

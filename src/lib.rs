@@ -16,6 +16,7 @@ pub mod hid;
 pub mod input;
 #[doc(hidden)]
 pub mod input_diagnostics;
+pub mod inputkit;
 pub mod ipc;
 pub mod pane_cache;
 pub mod process_job;

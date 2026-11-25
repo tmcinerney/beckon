@@ -100,7 +100,7 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
         for device in self.config.devices.iter().filter(|device| {
             matches!(
                 device.definition.adapter.as_str(),
-                "creator-micro" | "glove80"
+                "creator-micro" | "glove80" | "inputkit"
             )
         }) {
             if !started.iter().any(|(id, result)| {

@@ -166,6 +166,36 @@ these commands write ordinary keyboard input or control Herdr agents."
         #[command(subcommand)]
         command: CreatorMicroCommand,
     },
+    /// Manage Work Louder InputKit pairing and credentials.
+    Inputkit {
+        #[command(subcommand)]
+        command: InputkitCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum InputkitCommand {
+    /// Pair Beckon with the local Work Louder Input app and save 0600 credentials.
+    Pair(InputkitPairArgs),
+}
+
+#[derive(Args)]
+struct InputkitPairArgs {
+    /// Optional configured inputkit device id to read host/port/credentials from.
+    #[arg(long)]
+    device: Option<String>,
+    /// Localhost address of InputKit (default: configured device or 127.0.0.1).
+    #[arg(long)]
+    host: Option<String>,
+    /// InputKit WebSocket port (default: configured device or 19147).
+    #[arg(long)]
+    port: Option<u16>,
+    /// Path to save 0600 credentials JSON (default: configured device or XDG state dir).
+    #[arg(long)]
+    credentials: Option<PathBuf>,
+    /// Application name shown in Input's authorization prompt (default: Beckon).
+    #[arg(long)]
+    application_name: Option<String>,
 }
 
 #[derive(Args)]
@@ -436,6 +466,7 @@ fn main() -> Result<()> {
         CommandLine::Hid { command } => hid_command(command),
         CommandLine::ListenKeys => listen_keys(),
         CommandLine::CreatorMicro { command } => creator_micro_command(command),
+        CommandLine::Inputkit { command } => inputkit_command(command),
         CommandLine::Focus(args) => client(Request::FocusKey { key: args.key }),
     }
 }
@@ -468,6 +499,58 @@ fn initialize_tracing() {
         .with_target(false)
         .compact()
         .init();
+}
+
+fn inputkit_command(command: InputkitCommand) -> Result<()> {
+    match command {
+        InputkitCommand::Pair(args) => {
+            let configured_opts = if let Some(ref wanted) = args.device {
+                let cfg = config::load().context("load Beckon configuration for --device")?;
+                let dev = cfg
+                    .devices
+                    .into_iter()
+                    .find(|d| d.definition.adapter == "inputkit" && d.id == *wanted)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no configured inputkit device named {wanted:?}")
+                    })?;
+                Some(beckon::inputkit::options(&dev)?)
+            } else {
+                config::load().ok().and_then(|cfg| {
+                    cfg.devices
+                        .into_iter()
+                        .find(|d| d.definition.adapter == "inputkit")
+                        .and_then(|d| beckon::inputkit::options(&d).ok())
+                })
+            };
+
+            let host = args
+                .host
+                .or_else(|| configured_opts.as_ref().map(|o| o.host.clone()))
+                .unwrap_or_else(|| beckon::inputkit::DEFAULT_HOST.into());
+            let port = args
+                .port
+                .or_else(|| configured_opts.as_ref().map(|o| o.port))
+                .unwrap_or(beckon::inputkit::DEFAULT_PORT);
+            let application_name = args
+                .application_name
+                .or_else(|| configured_opts.as_ref().map(|o| o.application_name.clone()))
+                .unwrap_or_else(|| beckon::inputkit::DEFAULT_APPLICATION_NAME.into());
+            let credentials_path = match args.credentials {
+                Some(path) => path,
+                None => match configured_opts {
+                    Some(ref opts) => opts.credentials_path()?,
+                    None => beckon::inputkit::protocol::default_credentials_path(),
+                },
+            };
+
+            let app_id = beckon::inputkit::pair(&host, port, &application_name, &credentials_path)?;
+            println!(
+                "Paired InputKit applicationId={app_id} and saved 0600 credentials to {}",
+                credentials_path.display()
+            );
+            Ok(())
+        }
+    }
 }
 
 fn hid_command(command: HidCommand) -> Result<()> {

@@ -488,6 +488,7 @@ impl DisplaySet {
                 "creator-micro" => Box::new(crate::creator_micro::CreatorMicroDisplay::new(
                     device.clone(),
                 )?),
+                "inputkit" => Box::new(crate::inputkit::InputKitDisplay::new(device.clone())?),
                 "glove80" => {
                     let options: crate::input::GloveOptions =
                         toml::Value::Table(device.definition.options.clone()).try_into()?;
