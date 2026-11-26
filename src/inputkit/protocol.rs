@@ -174,16 +174,32 @@ pub fn request_authorization_params(application_name: &str) -> Value {
     })
 }
 
+fn device_id_to_json(device_id: &str) -> Value {
+    if let Ok(n) = device_id.parse::<u64>() {
+        json!(n)
+    } else {
+        json!(device_id)
+    }
+}
+
+fn value_to_device_id(value: &Value) -> Option<String> {
+    if let Some(n) = value.as_u64() {
+        Some(n.to_string())
+    } else {
+        value.as_str().map(str::to_owned)
+    }
+}
+
 pub fn get_device_info_params(device_id: &str) -> Value {
     json!({
-        "deviceId": device_id,
+        "deviceId": device_id_to_json(device_id),
     })
 }
 
 pub fn set_key_lighting_params(device_id: &str, identifier: &str, light: KeyLight) -> Value {
     match light {
         KeyLight::Clear => json!({
-            "deviceId": device_id,
+            "deviceId": device_id_to_json(device_id),
             "identifier": identifier,
             "isRegex": false,
             "effect": EFFECT_CLEAR,
@@ -194,15 +210,17 @@ pub fn set_key_lighting_params(device_id: &str, identifier: &str, light: KeyLigh
             brightness,
             speed,
         } => {
+            let rgb: u32 =
+                ((color.red as u32) << 16) | ((color.green as u32) << 8) | (color.blue as u32);
             let mut map = serde_json::Map::new();
-            map.insert("deviceId".into(), json!(device_id));
+            map.insert("deviceId".into(), device_id_to_json(device_id));
             map.insert("identifier".into(), json!(identifier));
             map.insert("isRegex".into(), json!(false));
             map.insert("effect".into(), json!(effect));
-            map.insert("color".into(), json!(color.to_string()));
-            map.insert("brightness".into(), json!(brightness));
+            map.insert("color".into(), json!(rgb));
+            map.insert("brightness".into(), json!(f64::from(brightness) / 100.0));
             if let Some(speed) = speed {
-                map.insert("speed".into(), json!(speed));
+                map.insert("speed".into(), json!(f64::from(speed) / 100.0));
             }
             Value::Object(map)
         }
@@ -299,9 +317,8 @@ pub fn parse_notification(method: &str, params: &Value) -> Notification {
         "keyTriggered" => {
             let device_id = params
                 .get("deviceId")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+                .and_then(value_to_device_id)
+                .unwrap_or_default();
             let identifier = params
                 .get("identifier")
                 .and_then(Value::as_str)
@@ -324,14 +341,13 @@ pub fn parse_notification(method: &str, params: &Value) -> Notification {
         "deviceInfoChanged" => {
             let device_id = params
                 .get("deviceId")
-                .and_then(Value::as_str)
+                .and_then(value_to_device_id)
                 .or_else(|| {
                     params
                         .get("device")
                         .and_then(|d| d.get("deviceId").or_else(|| d.get("id")))
-                        .and_then(Value::as_str)
-                })
-                .map(str::to_owned);
+                        .and_then(value_to_device_id)
+                });
             let serial_number = parse_serial_number(params);
             Notification::DeviceInfoChanged {
                 device_id,
@@ -354,19 +370,24 @@ pub fn parse_device_ids(value: &Value) -> Vec<String> {
     items
         .iter()
         .filter_map(|item| {
-            item.as_str()
-                .or_else(|| item.get("deviceId").and_then(Value::as_str))
-                .or_else(|| item.get("id").and_then(Value::as_str))
-                .map(str::to_owned)
+            value_to_device_id(item)
+                .or_else(|| item.get("deviceId").and_then(value_to_device_id))
+                .or_else(|| item.get("id").and_then(value_to_device_id))
         })
         .collect()
 }
 
-/// Extracts `serialNumber` from `{ "serialNumber": ... }` or `{ "device": { "serialNumber": ... } }`.
+/// Extracts `serialNumber` from `{ "serialNumber": ... }`, `{ "deviceInfo": { ... } }`, or `{ "device": { ... } }`.
 pub fn parse_serial_number(value: &Value) -> Option<String> {
     value
         .get("serialNumber")
         .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("deviceInfo")
+                .and_then(|d| d.get("serialNumber"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| {
             value
                 .get("device")
@@ -427,10 +448,11 @@ mod tests {
             brightness: 1.0,
             motion: Motion::Steady,
         }));
-        let steady_json = set_key_lighting_params("dev-1", "beckon-mic", steady);
+        let steady_json = set_key_lighting_params("1", "beckon-mic", steady);
+        assert_eq!(steady_json["deviceId"], 1);
         assert_eq!(steady_json["effect"], EFFECT_SOLID);
-        assert_eq!(steady_json["color"], "#FF0000");
-        assert_eq!(steady_json["brightness"], 100);
+        assert_eq!(steady_json["color"], 0xFF0000);
+        assert_eq!(steady_json["brightness"], 1.0);
         assert_eq!(steady_json["isRegex"], false);
 
         let breathe = KeyLight::from_treatment(Some(Treatment {
@@ -444,8 +466,9 @@ mod tests {
         }));
         let breathe_json = set_key_lighting_params("dev-1", "beckon-key1", breathe);
         assert_eq!(breathe_json["effect"], EFFECT_BREATHE);
-        assert_eq!(breathe_json["color"], "#0080FF");
-        assert_eq!(breathe_json["brightness"], 50);
+        assert_eq!(breathe_json["color"], 0x0080FF);
+        assert_eq!(breathe_json["brightness"], 0.5);
+        assert_eq!(breathe_json["speed"], 0.5);
     }
 
     #[test]

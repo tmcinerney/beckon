@@ -1903,8 +1903,8 @@ binding = "key1"
             .position(|r| r.params["identifier"] == "beckon-mic" && r.params["effect"] == 1)
             .unwrap();
         assert_eq!(rpcs[active_idx].params["isRegex"], false);
-        assert_eq!(rpcs[active_idx].params["color"], "#FF0000");
-        assert_eq!(rpcs[active_idx].params["brightness"], 100);
+        assert_eq!(rpcs[active_idx].params["color"], 0xFF0000);
+        assert_eq!(rpcs[active_idx].params["brightness"], 1.0);
 
         let clear_rpc = &rpcs[active_idx + 1];
         assert_eq!(clear_rpc.params["identifier"], "beckon-mic");
