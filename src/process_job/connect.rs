@@ -278,24 +278,15 @@ mod tests {
         let first = jobs.submit(false, end).unwrap();
         seen.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(jobs.poll(end),Some(JobOutcome::TimedOut{id}) if id==first));
-        assert!(
-            jobs.submit(true, Instant::now() + Duration::from_secs(1))
-                .is_err()
-        );
+        // AIDEV-NOTE: a timed-out job now clears the lease immediately (the worker
+        // wedged-forever bug is fixed), so a second submit is ACCEPTED right away;
+        // its healthy connect runs after the hung first job is released.
         release.send(()).unwrap();
-        let limit = Instant::now() + Duration::from_secs(5);
-        while jobs.is_busy() {
-            assert!(
-                jobs.poll(Instant::now()).is_none(),
-                "late timeout result cannot apply"
-            );
-            assert!(Instant::now() < limit);
-            std::thread::yield_now();
-        }
         let second = jobs
             .submit(true, Instant::now() + Duration::from_secs(1))
             .unwrap();
         assert!(second > first);
+        let limit = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(outcome) = jobs.poll(Instant::now()) {
                 assert!(matches!(outcome,JobOutcome::Completed{id,result:Ok(7)} if id==second));

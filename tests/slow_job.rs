@@ -24,7 +24,19 @@ fn expired_source_work_is_not_executed_and_does_not_destroy_the_single_lane() {
         std::thread::yield_now();
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    jobs.submit(2, limit).unwrap();
+    // AIDEV-NOTE: after a timeout the lease is cleared, but the worker may still
+    // be draining the expired job from its capacity-1 mailbox. Retry the next
+    // submit until the lane accepts it (bounded); expired work must not destroy
+    // the lane.
+    let accepted = Instant::now() + Duration::from_secs(5);
+    while let Err(_) = jobs.submit(2, Instant::now() + Duration::from_secs(5)) {
+        let _ = jobs.poll(Instant::now());
+        assert!(
+            Instant::now() < accepted,
+            "worker never drained its mailbox"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     loop {
         if let Some(JobOutcome::Completed { result, .. }) = jobs.poll(Instant::now()) {
             assert_eq!(result, 2);
@@ -72,8 +84,8 @@ fn daemon_turn_slow_source_has_one_lease_and_timeout_never_replays_a_late_result
     let (started, seen) = mpsc::sync_channel(1);
     let mut jobs = SourceJobs::spawn(move || {
         move |value: u64, _deadline| {
-            started.send(()).unwrap();
-            wait.recv().unwrap();
+            let _ = started.send(());
+            let _ = wait.recv();
             value + 1
         }
     })
@@ -86,18 +98,43 @@ fn daemon_turn_slow_source_has_one_lease_and_timeout_never_replays_a_late_result
     assert!(
         matches!(jobs.poll(now+Duration::from_millis(1000)),Some(JobOutcome::TimedOut {id:actual}) if actual==id)
     );
+    // AIDEV-NOTE: the wedged-lease bug is fixed: a timed-out job clears the
+    // lease so a hung source job can no longer block every later navigation.
     assert!(
-        jobs.is_busy(),
-        "timeout is not permission for overlapping source work"
+        !jobs.is_busy(),
+        "timeout must clear the lease so the next job can run"
     );
+    // The worker is still blocked inside the timed-out job (capacity-1
+    // mailbox). Release it, then retry the second submit until the worker
+    // returns to its recv loop; the late result of job 1 is discarded by id.
     release.send(()).unwrap();
+    let drained = Instant::now() + Duration::from_secs(5);
+    let second = loop {
+        match jobs.submit(99, Instant::now() + Duration::from_secs(5)) {
+            Ok(id) => break id,
+            Err(_) => {
+                let _ = jobs.poll(Instant::now());
+                assert!(Instant::now() < drained, "worker never drained its mailbox");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    assert!(second > id);
     let limit = Instant::now() + Duration::from_secs(5);
-    while jobs.is_busy() {
+    loop {
+        let outcome = jobs.poll(now + Duration::from_secs(2));
+        if let Some(JobOutcome::Completed { id: done, .. }) = outcome {
+            assert_eq!(
+                done, second,
+                "the late result of the timed-out job must be discarded"
+            );
+            break;
+        }
         assert!(
-            jobs.poll(now + Duration::from_secs(2)).is_none(),
-            "late result must be discarded"
+            Instant::now() < limit,
+            "second job never completed: {outcome:?}"
         );
-        assert!(Instant::now() < limit);
         std::thread::yield_now();
     }
+    assert!(!jobs.is_busy());
 }

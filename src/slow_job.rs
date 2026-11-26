@@ -123,8 +123,11 @@ impl<J: Send + 'static, R: Send + 'static> SourceJobs<J, R> {
             }
             Err(TryRecvError::Empty) => {
                 if now >= active.deadline && !active.timed_out {
-                    active.timed_out = true;
-                    Some(JobOutcome::TimedOut { id: active.id })
+                    // AIDEV-NOTE: a timed-out job must not wedge the worker forever.
+                    // Take `active` now so is_busy() clears and the next job can run;
+                    // if the stale result arrives later it is dropped by id check.
+                    let expired = self.active.take().expect("active job");
+                    Some(JobOutcome::TimedOut { id: expired.id })
                 } else {
                     None
                 }
@@ -134,3 +137,66 @@ impl<J: Send + 'static, R: Send + 'static> SourceJobs<J, R> {
 }
 // Dropping the request sender retires the worker after its current bounded job.
 // There is deliberately no main-thread join, replay or replacement worker.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    // A job whose worker never answers must clear `active` once its deadline
+    // passes, so is_busy() stops blocking every later navigation/refresh.
+    #[test]
+    fn timed_out_job_clears_busy_so_the_next_job_can_run() {
+        struct Never(std::sync::mpsc::Receiver<()>);
+        let (ignore_tx, ignore_rx) = mpsc::channel::<()>();
+        let mut jobs: SourceJobs<Never, ()> = SourceJobs::spawn(move || {
+            move |job: Never, _deadline: Instant| {
+                // Hang forever: the worker thread blocks on this job.
+                let _ = job.0.recv();
+            }
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let id = jobs.submit(Never(ignore_rx), deadline).unwrap();
+        assert!(jobs.is_busy());
+
+        // Drain poll until the timeout is observed.
+        let mut observed_timeout = false;
+        let limit = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < limit {
+            if let Some(JobOutcome::TimedOut { id: timed }) =
+                jobs.poll(Instant::now() + Duration::from_secs(1))
+            {
+                assert_eq!(timed, id);
+                observed_timeout = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(observed_timeout, "expected the hung job to time out");
+        assert!(!jobs.is_busy(), "a timed-out job must clear busy");
+
+        // The hung worker must return to its recv loop before the next submit
+        // can be queued (the request mailbox has capacity 1). Release the gate
+        // and wait for the worker to finish job 1, then submit job 2, which
+        // hangs on a channel the test keeps open.
+        drop(ignore_tx);
+        let drained = Instant::now() + Duration::from_secs(5);
+        let second = loop {
+            let (keep_tx, hang_rx) = mpsc::channel::<()>();
+            match jobs.submit(Never(hang_rx), Instant::now() + Duration::from_secs(30)) {
+                Ok(id) => break (id, keep_tx),
+                Err(_) => {
+                    drop(keep_tx);
+                    let _ = jobs.poll(Instant::now());
+                    assert!(Instant::now() < drained, "worker never drained its mailbox");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        assert!(second.0 > id, "the second job must get a fresh id");
+        assert!(jobs.is_busy());
+        drop(second.1);
+    }
+}
