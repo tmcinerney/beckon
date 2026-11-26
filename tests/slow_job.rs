@@ -120,9 +120,14 @@ fn daemon_turn_slow_source_has_one_lease_and_timeout_never_replays_a_late_result
         }
     };
     assert!(second > id);
+    // Job 2 uses the same gate. Drain job 1's late result before letting
+    // job 2 publish into the single-slot completion channel.
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(jobs.poll(Instant::now()).is_none());
+    release.send(()).unwrap();
     let limit = Instant::now() + Duration::from_secs(5);
     loop {
-        let outcome = jobs.poll(now + Duration::from_secs(2));
+        let outcome = jobs.poll(Instant::now());
         if let Some(JobOutcome::Completed { id: done, .. }) = outcome {
             assert_eq!(
                 done, second,
@@ -130,10 +135,7 @@ fn daemon_turn_slow_source_has_one_lease_and_timeout_never_replays_a_late_result
             );
             break;
         }
-        assert!(
-            Instant::now() < limit,
-            "second job never completed: {outcome:?}"
-        );
+        assert!(Instant::now() < limit, "second job never completed");
         std::thread::yield_now();
     }
     assert!(!jobs.is_busy());
