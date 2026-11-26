@@ -31,7 +31,7 @@ use crate::{
     display::{
         Connectivity, DeviceEvent, DeviceObservation, DiagnosticCode, DisplaySink, InputBatch,
         InputContinuity, InputPollBudget, InputPollMode, MemberDescriptor, PublishOutcome,
-        Recovery, TransportStart, TypedFailure,
+        Recovery, TransportEpoch, TransportStart, TypedFailure,
     },
     render::RenderPlan,
 };
@@ -232,6 +232,9 @@ pub fn pair(
 struct Shared {
     events: VecDeque<DeviceEvent>,
     connected: bool,
+    /// Monotonic connection generation: bumped on every reconnect so the
+    /// daemon sees a fresh TransportEpoch and re-validates trust cleanly.
+    connection_generation: u64,
     observation: DeviceObservation,
     desired: BTreeMap<String, KeyLight>,
     desired_version: u64,
@@ -246,6 +249,7 @@ impl Shared {
         Self {
             events: VecDeque::new(),
             connected: false,
+            connection_generation: 0,
             observation: DeviceObservation {
                 observation_supported: true,
                 connectivity: Connectivity::Unknown,
@@ -279,6 +283,7 @@ impl Shared {
 
     fn mark_connected(&mut self) {
         self.connected = true;
+        self.connection_generation = self.connection_generation.saturating_add(1);
         self.observation.connectivity = Connectivity::Connected;
         self.observation.observed_at = Some(Instant::now());
         if let Some(failure) = &mut self.observation.last_failure
@@ -403,6 +408,17 @@ impl DisplaySink for InputKitDisplay {
 
     fn stop_transport(&mut self) {
         self.stop.store(true, Ordering::Release);
+    }
+
+    fn transport_epoch(&self) -> Option<TransportEpoch> {
+        // The InputKit actor has no native per-connection identity; a monotonic
+        // generation kept in Shared gives the daemon a stable epoch per
+        // connection and a fresh one on every reconnect.
+        self.shared.lock().ok().map(|s| TransportEpoch {
+            actor: 1,
+            connection: s.connection_generation,
+            selector: 0,
+        })
     }
 
     fn diagnostics(&self) -> DeviceObservation {
