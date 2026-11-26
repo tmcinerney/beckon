@@ -1302,9 +1302,10 @@ impl TurnController {
                         let down_trusted = if ordinary {
                             ordinary_trusted
                         } else if !actor && control.ordinary && control.binding.is_some() {
-                            clean
-                                && !navigation_active
-                                && !edges.values().any(|(down, up)| *down && *up)
+                            // AIDEV-NOTE: loss-free message transports (inputkit) deliver each edge
+                            // exactly once in order. A same-batch press+release tap is a real user
+                            // tap, not a replay: trust the down on any clean non-actor batch.
+                            clean && !navigation_active
                         } else {
                             !ambiguous
                         };
