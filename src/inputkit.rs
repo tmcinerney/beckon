@@ -474,11 +474,25 @@ impl DisplaySink for InputKitDisplay {
             .shared
             .lock()
             .map_err(|_| anyhow!("inputkit shared state poisoned"))?;
-        let take = shared.events.len().min(budget.max_raw_frames);
-        let events: Vec<DeviceEvent> = shared.events.drain(..take).collect();
+        let max_take = shared.events.len().min(budget.max_raw_frames);
+        let mut events = Vec::with_capacity(max_take);
+        let mut seen_keys = BTreeSet::new();
+        for _ in 0..max_take {
+            if let Some(DeviceEvent::Key { address, .. }) = shared.events.front()
+                && seen_keys.contains(address)
+            {
+                break;
+            }
+            if let Some(ev) = shared.events.pop_front() {
+                if let DeviceEvent::Key { ref address, .. } = ev {
+                    seen_keys.insert(address.clone());
+                }
+                events.push(ev);
+            }
+        }
         let raw_frames = events.len();
         let has_boundary = events.iter().any(DeviceEvent::is_boundary);
-        let drained = shared.events.is_empty() && shared.connected;
+        let drained = shared.connected;
         let continuity = if !shared.connected {
             InputContinuity::Lost
         } else if has_boundary {
@@ -1880,7 +1894,7 @@ binding = "key1"
             thread::sleep(Duration::from_millis(10));
         }
 
-        // Release/off -> effect: 6 (clear override, NEVER effect: 0), paced >= 250ms after previous.
+        // Release/off -> solid black (effect: 1, color: 0, brightness: 0.0; NEVER effect: 0), paced >= 250ms.
         feedback.clear();
         assert_eq!(
             display.publish_feedback(&plan, &feedback).unwrap(),
@@ -1890,8 +1904,11 @@ binding = "key1"
         while !server.lighting_rpcs().windows(2).any(|w| {
             w[0].params["identifier"] == "beckon-mic"
                 && w[0].params["effect"] == 1
+                && w[0].params["color"] == 0xFF0000
                 && w[1].params["identifier"] == "beckon-mic"
-                && w[1].params["effect"] == 6
+                && w[1].params["effect"] == 1
+                && w[1].params["color"] == 0
+                && w[1].params["brightness"] == 0.0
         }) {
             assert!(Instant::now() < limit);
             thread::sleep(Duration::from_millis(10));
@@ -1900,7 +1917,11 @@ binding = "key1"
         let rpcs = server.lighting_rpcs();
         let active_idx = rpcs
             .iter()
-            .position(|r| r.params["identifier"] == "beckon-mic" && r.params["effect"] == 1)
+            .position(|r| {
+                r.params["identifier"] == "beckon-mic"
+                    && r.params["effect"] == 1
+                    && r.params["color"] == 0xFF0000
+            })
             .unwrap();
         assert_eq!(rpcs[active_idx].params["isRegex"], false);
         assert_eq!(rpcs[active_idx].params["color"], 0xFF0000);
@@ -1909,8 +1930,9 @@ binding = "key1"
         let clear_rpc = &rpcs[active_idx + 1];
         assert_eq!(clear_rpc.params["identifier"], "beckon-mic");
         assert_eq!(clear_rpc.params["isRegex"], false);
-        assert_eq!(clear_rpc.params["effect"], 6);
-        assert!(clear_rpc.params.get("color").is_none());
+        assert_eq!(clear_rpc.params["effect"], 1);
+        assert_eq!(clear_rpc.params["color"], 0);
+        assert_eq!(clear_rpc.params["brightness"], 0.0);
 
         for pair in rpcs.windows(2) {
             let gap = pair[1].at.duration_since(pair[0].at);
@@ -2354,32 +2376,30 @@ binding = "key1"
         display.start_transport().unwrap();
         wait_connected(&display);
 
-        // Wait for at least one initial clear (effect: 6) on connect.
+        // Wait for at least one initial dark/off clear (effect: 1, color: 0, brightness: 0.0) on connect.
+        let is_clear =
+            |r: &serde_json::Value| r["effect"] == 1 && r["color"] == 0 && r["brightness"] == 0.0;
         let limit = Instant::now() + Duration::from_secs(2);
-        while !server
-            .lighting_rpcs()
-            .iter()
-            .any(|r| r.params["effect"] == 6)
-        {
+        while !server.lighting_rpcs().iter().any(|r| is_clear(&r.params)) {
             assert!(Instant::now() < limit);
             thread::sleep(Duration::from_millis(10));
         }
 
-        // Disconnect and reconnect while desired remains Clear; must send effect: 6 again.
+        // Disconnect and reconnect while desired remains Clear; must send dark/off clear again.
         let before = server.lighting_rpcs().len();
         server.close_connection();
         let limit = Instant::now() + Duration::from_secs(3);
         while server.lighting_rpcs().len() <= before {
             assert!(
                 Instant::now() < limit,
-                "expected effect: 6 clear sweep after reconnect"
+                "expected clear sweep after reconnect"
             );
             thread::sleep(Duration::from_millis(15));
         }
         let after = server.lighting_rpcs();
         assert!(
-            after[before..].iter().any(|r| r.params["effect"] == 6),
-            "post-reconnect lighting must send effect: 6 to clear stale hardware overrides"
+            after[before..].iter().any(|r| is_clear(&r.params)),
+            "post-reconnect lighting must clear stale hardware overrides to dark/off"
         );
         assert!(
             after.iter().all(|r| r.params["effect"] != 0),

@@ -1301,6 +1301,10 @@ impl TurnController {
                         // the capture-derived ambiguity guard unchanged.
                         let down_trusted = if ordinary {
                             ordinary_trusted
+                        } else if !actor && control.ordinary && control.binding.is_some() {
+                            clean
+                                && !navigation_active
+                                && !edges.values().any(|(down, up)| *down && *up)
                         } else {
                             !ambiguous
                         };

@@ -198,11 +198,16 @@ pub fn get_device_info_params(device_id: &str) -> Value {
 
 pub fn set_key_lighting_params(device_id: &str, identifier: &str, light: KeyLight) -> Value {
     match light {
+        // AIDEV-NOTE: Creator Micro 2 firmware 0.7.0-rc.16 rejects effect: 0 and
+        // renders effect: 6 as a breathing/default state rather than dark/off.
+        // Solid black at zero brightness turns the key LED completely off.
         KeyLight::Clear => json!({
             "deviceId": device_id_to_json(device_id),
             "identifier": identifier,
             "isRegex": false,
-            "effect": EFFECT_CLEAR,
+            "effect": EFFECT_SOLID,
+            "color": 0,
+            "brightness": 0.0,
         }),
         KeyLight::Active {
             effect,
@@ -423,10 +428,10 @@ mod tests {
     #[test]
     fn key_light_never_emits_effect_zero() {
         let clear = set_key_lighting_params("dev-1", "beckon-mic", KeyLight::Clear);
-        assert_eq!(clear["effect"], EFFECT_CLEAR);
+        assert_eq!(clear["effect"], EFFECT_SOLID);
         assert_eq!(clear["isRegex"], false);
-        assert!(clear.get("color").is_none());
-        assert!(clear.get("brightness").is_none());
+        assert_eq!(clear["color"], 0);
+        assert_eq!(clear["brightness"], 0.0);
 
         let zero_brightness = KeyLight::from_treatment(Some(Treatment {
             color: Rgb {
