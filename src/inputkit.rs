@@ -411,14 +411,13 @@ impl DisplaySink for InputKitDisplay {
     }
 
     fn transport_epoch(&self) -> Option<TransportEpoch> {
-        // The InputKit actor has no native per-connection identity; a monotonic
-        // generation kept in Shared gives the daemon a stable epoch per
-        // connection and a fresh one on every reconnect.
-        self.shared.lock().ok().map(|s| TransportEpoch {
-            actor: 1,
-            connection: s.connection_generation,
-            selector: 0,
-        })
+        // AIDEV-NOTE: deliberately None. The turn controller treats any epoch-carrying
+        // device as an "actor" requiring owner-liveness snapshots in every batch,
+        // which this message-based adapter does not produce; that would silently
+        // distrust every press. InputKit is loss-free and ordered per connection;
+        // non-actor trust (clean batches, no down+up pairs, no navigation active)
+        // plus explicit Reset events on disconnect/identity change cover it.
+        None
     }
 
     fn diagnostics(&self) -> DeviceObservation {
