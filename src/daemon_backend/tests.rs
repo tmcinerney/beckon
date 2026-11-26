@@ -1236,6 +1236,36 @@ fn daemon_periodic_refresh_rotates_sources_and_scopes_failure_without_losing_oth
 }
 
 #[test]
+fn daemon_holds_binding_led_colors_during_long_mic_press() {
+    let mut rig = NavigationRig::new();
+    rig.poster.allow.set(true);
+    let initial = rig.state.plan.keys.clone();
+    assert!(initial.iter().all(|key| key.state.is_some()));
+
+    rig.step(&[("pad:16", true)]);
+    assert!(rig.state.switches.input_active());
+    let after_expiry = Instant::now() + Duration::from_secs(16);
+    rig.state.sample(after_expiry).unwrap();
+    assert!(rig.state.sources.panes_at(after_expiry).is_empty());
+    assert_eq!(rig.state.plan.keys, initial);
+
+    rig.step(&[("pad:16", false)]);
+    assert!(!rig.state.switches.input_active());
+    rig.state.sample(after_expiry).unwrap();
+    assert!(rig.state.plan.keys.iter().all(|key| key.state.is_none()));
+
+    let mut refreshed = rig.state.sources.observations();
+    for source in &mut refreshed {
+        for row in &mut source.agents {
+            row.observed_at = after_expiry;
+        }
+    }
+    rig.state.sources.apply(refreshed);
+    rig.state.sample(after_expiry).unwrap();
+    assert_eq!(rig.state.plan.keys, initial);
+}
+
+#[test]
 fn daemon_periodic_source_refresh_does_not_establish_an_authoritative_empty_ledger() {
     let (root, mut config) = fixture_config("unknown-ledger-refresh");
     config.herdr.enabled = false;

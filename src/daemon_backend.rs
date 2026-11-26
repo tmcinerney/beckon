@@ -52,6 +52,7 @@ pub(super) struct State<E: Emitter, S: BindingStore> {
     runtime: RuntimeState,
     snapshot: Option<RuntimeSnapshot>,
     plan: beckon::render::RenderPlan,
+    feedback_pause_at: Option<Instant>,
     refresh_due: BTreeMap<String, Instant>,
     refresh_cursor: usize,
     presentation: PresentationPublisher,
@@ -87,6 +88,7 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
             runtime: RuntimeState::new(instance, BuildIdentity::compiled()),
             snapshot: None,
             plan: beckon::render::render(&config.display, &[])?,
+            feedback_pause_at: None,
             refresh_due: BTreeMap::new(),
             refresh_cursor: 0,
             presentation: PresentationPublisher::default(),
@@ -269,6 +271,15 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
         None
     }
     fn sample(&mut self, now: Instant) -> Result<()> {
+        // AIDEV-NOTE: background source refresh is suspended while input owns
+        // output. Freeze only the binding LED age cutoff for that interval.
+        // Still honor ledger/source removals; navigation and runtime use real age.
+        let feedback_at = if self.switches.input_active() {
+            *self.feedback_pause_at.get_or_insert(now)
+        } else {
+            self.feedback_pause_at = None;
+            now
+        };
         let observations = self.sources.observations();
         let ledger = match self.store.load() {
             Ok(Some(state)) => LedgerRead::Available(state),
@@ -276,7 +287,7 @@ impl<E: Emitter, S: BindingStore> State<E, S> {
             Err(_) => LedgerRead::Invalid,
         };
         if let LedgerRead::Available(state) = &ledger {
-            let agents = self.sources.panes()?;
+            let agents = self.sources.panes_at(feedback_at);
             let bound = state
                 .bindings
                 .iter()

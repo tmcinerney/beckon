@@ -110,6 +110,18 @@ impl CachedSources {
             }
         }
     }
+    pub fn panes_at(&self, now: Instant) -> Vec<Agent> {
+        self.observations
+            .iter()
+            .flat_map(|source| &source.agents)
+            .filter(|row| {
+                row.available
+                    && now.saturating_duration_since(row.observed_at).as_millis()
+                        < u128::from(crate::runtime::STALE_AFTER_MS)
+            })
+            .map(|row| row.agent.clone())
+            .collect()
+    }
     pub fn take_commands(&self) -> Vec<SourceCommand> {
         std::mem::take(&mut *self.commands.borrow_mut())
     }
@@ -127,13 +139,7 @@ impl AgentSource for CachedSources {
         "sources"
     }
     fn panes(&self) -> Result<Vec<Agent>> {
-        Ok(self
-            .observations
-            .iter()
-            .flat_map(|source| &source.agents)
-            .filter(|row| row.available && row.observed_at.elapsed().as_millis() < 15000)
-            .map(|row| row.agent.clone())
-            .collect())
+        Ok(self.panes_at(Instant::now()))
     }
     fn observed_sessions(&self) -> Result<BTreeSet<String>> {
         Ok(self
