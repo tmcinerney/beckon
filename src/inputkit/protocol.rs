@@ -196,7 +196,12 @@ pub fn get_device_info_params(device_id: &str) -> Value {
     })
 }
 
-pub fn set_key_lighting_params(device_id: &str, identifier: &str, light: KeyLight) -> Value {
+pub fn set_key_lighting_params(
+    device_id: &str,
+    identifier: &str,
+    is_regex: bool,
+    light: KeyLight,
+) -> Value {
     match light {
         // AIDEV-NOTE: Creator Micro 2 firmware 0.7.0-rc.16 rejects effect: 0 and
         // renders effect: 6 as a breathing/default state rather than dark/off.
@@ -204,7 +209,7 @@ pub fn set_key_lighting_params(device_id: &str, identifier: &str, light: KeyLigh
         KeyLight::Clear => json!({
             "deviceId": device_id_to_json(device_id),
             "identifier": identifier,
-            "isRegex": false,
+            "isRegex": is_regex,
             "effect": EFFECT_SOLID,
             "color": 0,
             "brightness": 0.0,
@@ -220,7 +225,7 @@ pub fn set_key_lighting_params(device_id: &str, identifier: &str, light: KeyLigh
             let mut map = serde_json::Map::new();
             map.insert("deviceId".into(), device_id_to_json(device_id));
             map.insert("identifier".into(), json!(identifier));
-            map.insert("isRegex".into(), json!(false));
+            map.insert("isRegex".into(), json!(is_regex));
             map.insert("effect".into(), json!(effect));
             map.insert("color".into(), json!(rgb));
             map.insert("brightness".into(), json!(f64::from(brightness) / 100.0));
@@ -427,7 +432,7 @@ mod tests {
 
     #[test]
     fn key_light_never_emits_effect_zero() {
-        let clear = set_key_lighting_params("dev-1", "beckon-mic", KeyLight::Clear);
+        let clear = set_key_lighting_params("dev-1", "beckon-mic", false, KeyLight::Clear);
         assert_eq!(clear["effect"], EFFECT_SOLID);
         assert_eq!(clear["isRegex"], false);
         assert_eq!(clear["color"], 0);
@@ -453,7 +458,7 @@ mod tests {
             brightness: 1.0,
             motion: Motion::Steady,
         }));
-        let steady_json = set_key_lighting_params("1", "beckon-mic", steady);
+        let steady_json = set_key_lighting_params("1", "beckon-mic", false, steady);
         assert_eq!(steady_json["deviceId"], 1);
         assert_eq!(steady_json["effect"], EFFECT_SOLID);
         assert_eq!(steady_json["color"], 0xFF0000);
@@ -469,7 +474,7 @@ mod tests {
             brightness: 0.5,
             motion: Motion::Breathe,
         }));
-        let breathe_json = set_key_lighting_params("dev-1", "beckon-key1", breathe);
+        let breathe_json = set_key_lighting_params("dev-1", "beckon-key1", false, breathe);
         assert_eq!(breathe_json["effect"], EFFECT_BREATHE);
         assert_eq!(breathe_json["color"], 0x0080FF);
         assert_eq!(breathe_json["brightness"], 0.5);

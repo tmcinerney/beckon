@@ -386,6 +386,21 @@ impl DisplaySink for InputKitDisplay {
         let device_id = self.device.id.clone();
         let options = self.options.clone();
         let configured_ids = self.configured_ids.clone();
+        let lighting_groups = self
+            .device
+            .definition
+            .keys
+            .values()
+            .filter(|key| key.action.is_some() && key.members.len() > 1)
+            .filter_map(|key| {
+                LightingGroup::new(
+                    key.members
+                        .iter()
+                        .map(|member| member.address.clone())
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
         let shared = self.shared.clone();
         let stop = self.stop.clone();
         let lighting_pace = self.lighting_pace;
@@ -399,6 +414,7 @@ impl DisplaySink for InputKitDisplay {
                     shared,
                     stop,
                     lighting_pace,
+                    lighting_groups,
                 );
             })
             .context("spawn inputkit transport thread")?;
@@ -529,8 +545,33 @@ impl DisplaySink for InputKitDisplay {
 struct InFlightLighting {
     id: u64,
     identifier: String,
+    group: Option<usize>,
     target: KeyLight,
     sent_at: Instant,
+}
+
+struct LightingGroup {
+    members: Vec<String>,
+    pattern: String,
+}
+
+impl LightingGroup {
+    fn new(members: Vec<String>) -> Option<Self> {
+        let mut pattern = String::from("^(");
+        for (i, id) in members.iter().enumerate() {
+            if i != 0 {
+                pattern.push('|');
+            }
+            for ch in id.chars() {
+                if "\\.^$|?*+()[]{}".contains(ch) {
+                    pattern.push('\\');
+                }
+                pattern.push(ch);
+            }
+        }
+        pattern.push_str(")$");
+        (pattern.encode_utf16().count() <= 256).then_some(Self { members, pattern })
+    }
 }
 
 fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
@@ -551,6 +592,7 @@ fn actor_main(
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     lighting_pace: Duration,
+    lighting_groups: Vec<LightingGroup>,
 ) {
     let mut backoff = INITIAL_RECONNECT_BACKOFF;
     while !stop.load(Ordering::Acquire) {
@@ -668,12 +710,18 @@ fn actor_main(
                 && in_flight_lighting.is_none()
                 && last_lighting_sent.is_none_or(|t| t.elapsed() >= lighting_pace)
                 && lighting_backoff_until.is_none_or(|t| Instant::now() >= t)
-                && let Some((identifier, target)) =
-                    next_lighting_update(&shared, &applied, last_lit_key.as_deref())
+                && let Some((identifier, target, group)) = next_lighting_update(
+                    &shared,
+                    &applied,
+                    last_lit_key.as_deref(),
+                    &lighting_groups,
+                )
             {
                 let rpc_id = next_rpc_id;
                 next_rpc_id = next_rpc_id.wrapping_add(1);
-                let params = set_key_lighting_params(vid, &identifier, target);
+                let selector =
+                    group.map_or(identifier.as_str(), |i| lighting_groups[i].pattern.as_str());
+                let params = set_key_lighting_params(vid, selector, group.is_some(), target);
                 match request_json(rpc_id, "setKeyLighting", Some(params))
                     .and_then(|msg| ws.send_text(&msg))
                 {
@@ -684,6 +732,7 @@ fn actor_main(
                         in_flight_lighting = Some(InFlightLighting {
                             id: rpc_id,
                             identifier,
+                            group,
                             target,
                             sent_at: now,
                         });
@@ -839,7 +888,13 @@ fn actor_main(
                         let inflight = in_flight_lighting.take().unwrap();
                         match result {
                             Ok(_) => {
-                                applied.insert(inflight.identifier, inflight.target);
+                                if let Some(i) = inflight.group {
+                                    for member in &lighting_groups[i].members {
+                                        applied.insert(member.clone(), inflight.target);
+                                    }
+                                } else {
+                                    applied.insert(inflight.identifier, inflight.target);
+                                }
                                 if let Ok(mut s) = shared.lock() {
                                     s.observation.last_output_success = Some(Instant::now());
                                     if let Some(failure) = &mut s.observation.last_failure
@@ -918,8 +973,20 @@ fn next_lighting_update(
     shared: &Arc<Mutex<Shared>>,
     applied: &BTreeMap<String, KeyLight>,
     last_lit_key: Option<&str>,
-) -> Option<(String, KeyLight)> {
-    let desired = shared.lock().ok()?.desired.clone();
+    groups: &[LightingGroup],
+) -> Option<(String, KeyLight, Option<usize>)> {
+    let shared = shared.lock().ok()?;
+    let desired = &shared.desired;
+    let update = |id: &String, target| {
+        let group = groups.iter().position(|group| {
+            group.members.contains(id)
+                && group
+                    .members
+                    .iter()
+                    .all(|member| desired.get(member) == Some(&target))
+        });
+        (id.clone(), target, group)
+    };
     if desired.is_empty() {
         return None;
     }
@@ -937,13 +1004,13 @@ fn next_lighting_update(
             && (matches!(target, KeyLight::Active { .. })
                 || matches!(current, Some(KeyLight::Active { .. })))
         {
-            return Some((id.clone(), target));
+            return Some(update(id, target));
         }
     }
     // Priority 2: initial/post-reconnect unknown -> Clear sweep so stale hardware overrides are cleared.
     for (id, &target) in keys {
         if applied.get(id).copied() != Some(target) {
-            return Some((id.clone(), target));
+            return Some(update(id, target));
         }
     }
     None
@@ -2508,6 +2575,12 @@ mode = "hold"
 [keys.mic]
 members = ["creator-micro:mic-l", "creator-micro:mic-r"]
 action = "dictate"
+effects = "recording"
+
+[effects.recording.held]
+color = "#FF0000"
+brightness = 1.0
+motion = "steady"
 "##,
             server.port,
             creds_path.display()
@@ -2528,6 +2601,33 @@ action = "dictate"
         let emitter = RecordingEmitter::default();
         let mut switches = Switches::new(&[device.clone()], emitter.clone()).unwrap();
         let mut turns = TurnController::new(&[device]);
+        let plan = crate::render::render(&DisplayConfig::default(), &[]).unwrap();
+        let expect_light = |display: &mut InputKitDisplay,
+                            switches: &Switches<RecordingEmitter>,
+                            from: usize,
+                            color: u32| {
+            display
+                .publish_feedback(&plan, &switches.treatments())
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let calls = server.lighting_rpcs();
+                if let Some(call) = calls.iter().skip(from).find(|r| r.params["color"] == color) {
+                    assert_eq!(call.params["identifier"], "^(mic-l|mic-r)$");
+                    assert_eq!(call.params["isRegex"], true);
+                    assert_eq!(
+                        call.params["brightness"],
+                        if color == 0 { 0.0 } else { 1.0 }
+                    );
+                    return calls.len();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for grouped lighting"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
 
         let drain_into_turns = |display: &mut InputKitDisplay,
                                 switches: &mut Switches<RecordingEmitter>,
@@ -2566,6 +2666,7 @@ action = "dictate"
         drain_into_turns(&mut display, &mut switches, &mut turns, true);
         assert_eq!(emitter.snapshot().len(), 1);
         assert!(emitter.snapshot()[0].1);
+        let red_seen = expect_light(&mut display, &switches, 0, 0xFF0000);
 
         // Press R -> still down (still 1 event).
         server.send_notification(
@@ -2591,6 +2692,7 @@ action = "dictate"
         drain_into_turns(&mut display, &mut switches, &mut turns, true);
         assert_eq!(emitter.snapshot().len(), 2);
         assert!(!emitter.snapshot()[1].1);
+        expect_light(&mut display, &switches, red_seen, 0);
 
         // Press L -> down (3 events), then disconnect -> Reset -> single up (4 events).
         server.send_notification(
