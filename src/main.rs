@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Write},
@@ -10,22 +10,18 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use beckon::{
-    action::RepeatPressConfirm,
-    config::{self, InputProfile},
+    config::{self},
     core::{
-        AgentPresentation, AgentRef, AgentSource, BindingService, BindingState, BindingStore,
-        PresentationTokenWrite, STATE_VERSION,
+        AgentPresentation, AgentRef, AgentSource, BindingService, BindingStore,
+        PresentationTokenWrite,
     },
-    display::DisplaySet,
-    focus::{CommandFocus, FocusAdapter, FocusContext},
-    herdr::{HerdrCli, LivePaneDirectory, discover_sessions},
+    display::{DeviceEvent, DisplaySet},
+    herdr::{HerdrCli, discover_sessions},
     hid::{self, Status, StatusSnapshot},
-    input::{
-        Glove80HotkeyInput, InputAdapter, MacbookFunctionKeyInput, RegisteredInput,
-        register_adapters,
-    },
+    input::ConfiguredInput,
     session::SessionRouter,
     state::JsonBindingStore,
+    switches::{Switches, SystemEmitter},
     terminal::{self, SurfaceHandle, SurfaceRecord, TerminalLink},
 };
 use clap::{Args, Parser, Subcommand};
@@ -33,8 +29,10 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
-use tracing::{debug, info, info_span, warn};
+use tracing::{debug, info};
 use tracing_subscriber::EnvFilter;
+
+mod daemon_backend;
 
 #[derive(Parser)]
 #[command(
@@ -43,15 +41,15 @@ use tracing_subscriber::EnvFilter;
     about = "Bind agents to navigation keys and render their state to device lights",
     long_about = "Beckon is a local, display-and-navigation-first companion for agent\n\
 terminals. Sources are pluggable and declared in configuration (Rex blocks and\n\
-Herdr panes today). It binds an explicitly selected agent to a logical F key,\n\
+Herdr panes today). It binds an explicitly selected agent to a configured key,\n\
 shows bindings, focuses a bound agent, and renders state to device lights. It\n\
-never sends agent input, approves tools, or answers prompts unless the optional\n\
+never sends keystrokes unless a chord action is explicitly configured or the\n\
 repeat-press confirmation action is explicitly enabled.",
     after_help = "AGENT WORKFLOW:\n\
   1. Run `beckon status` to inspect currently occupied keys.\n\
-  2. In the intended Rex terminal or Herdr pane, run `beckon bind --key f3`;\n\
+  2. Verify the intended pane ID, then run `beckon bind --pane <id> --key key3`;\n\
      omit --key only when first-free assignment is intended.\n\
-  3. From any context, run `beckon release --key f3` to clear that key.\n\
+  3. From any context, run `beckon release --key key3` to clear that key.\n\
 \n\
 The `beckond` command is an installed PATH wrapper for `beckon daemon`. Normally\n\
 Home Manager starts it. Start it manually only for local development or recovery.\n\
@@ -65,6 +63,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum CommandLine {
+    /// Clear inferred feedback state and release any held output for a device.
+    Reset {
+        #[arg(long)]
+        device: String,
+    },
+    /// Print configured physical controls, binding targets and action references.
+    Keys,
     /// Create a commented configuration template without overwriting an existing file.
     #[command(
         long_about = "Create the optional machine-local configuration template.\n\
@@ -85,28 +90,28 @@ Normally Home Manager runs this as `beckond`; do not start a second copy unless\
 you are deliberately recovering or developing the service."
     )]
     Daemon,
-    /// Explicitly bind the current agent to a Beckon key. Run it in that terminal.
+    /// Bind an explicitly selected pane or block to a Beckon key.
     #[command(
         long_about = "Explicitly register one agent with one logical Beckon key.\n\
 \n\
-Run this inside the terminal being registered. `beckon` resolves the identity\n\
-from the source's configured environment: REX_SESSION + REX_BLOCK for Rex,\n\
-HERDR_PANE_ID for Herdr. From anywhere else, provide `--pane <id>`.\n\
+Provide a nonblank `--pane <id>` (a Herdr pane ID or Rex block ID). Beckon\n\
+searches across configured sources; add `--session` to narrow the search.\n\
+Inherited identity environment variables do not select the target.\n\
 \n\
-Specify `--key f1` through `--key f10` to choose a key. Omitting --key uses the\n\
+Specify a configured id, e.g. `--key key1`, to choose a key. Omitting --key uses the\n\
 first available key, except that an already-bound agent keeps its existing key.\n\
 Beckon never auto-registers agents. A requested key that is already occupied\n\
-is not replaced: release it first with `beckon release --key f1`.\n\
+is not replaced: release it first with `beckon release --key key1`.\n\
 \n\
-Note that logical keys f7-f10 have no physical Creator Micro indicator; only\n\
-the AG ids declared in outputs.creator_micro.slots are lit."
+Run `beckon keys` to inspect physical mappings and their binding ids."
     )]
     Bind(BindArgs),
-    /// Clear a pane's Beckon binding. Defaults to $HERDR_PANE_ID; --key works from any pane.
+    /// Clear a Beckon binding by explicit pane or key, or clear all bindings.
     #[command(
-        long_about = "Remove a Beckon registration. Run this in the bound pane, provide\n\
-`--pane <pane-id>`, or use `--key f1` through `--key f10` from anywhere.\n\
-For a pane ID that exists in more than one Herdr session, add `--session`.\n\
+        long_about = "Remove a Beckon registration. Provide a nonblank `--pane <id>` and\n\
+optionally `--session` to narrow the search across configured sources. Inherited\n\
+identity environment variables do not select the target. Alternatively, use\n\
+a configured key (e.g. `--key key1`) or `--all` from anywhere.\n\
 This changes only the local Beckon binding and the pane's visible fkey token; it\n\
 does not close a pane or control an agent."
     )]
@@ -152,7 +157,7 @@ these commands write ordinary keyboard input or control Herdr agents."
         #[command(subcommand)]
         command: HidCommand,
     },
-    /// Log the ten Beckon-layer function-key events until interrupted.
+    /// Log configured global-shortcut events until interrupted.
     ListenKeys,
     /// Focus the agent bound to a logical key, as a pad press would.
     Focus(FocusArgs),
@@ -161,17 +166,49 @@ these commands write ordinary keyboard input or control Herdr agents."
         #[command(subcommand)]
         command: CreatorMicroCommand,
     },
+    /// Manage Work Louder InputKit pairing and credentials.
+    Inputkit {
+        #[command(subcommand)]
+        command: InputkitCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum InputkitCommand {
+    /// Pair Beckon with the local Work Louder Input app and save 0600 credentials.
+    Pair(InputkitPairArgs),
+}
+
+#[derive(Args)]
+struct InputkitPairArgs {
+    /// Optional configured inputkit device id to read host/port/credentials from.
+    #[arg(long)]
+    device: Option<String>,
+    /// Localhost address of InputKit (default: configured device or 127.0.0.1).
+    #[arg(long)]
+    host: Option<String>,
+    /// InputKit WebSocket port (default: configured device or 19147).
+    #[arg(long)]
+    port: Option<u16>,
+    /// Path to save 0600 credentials JSON (default: configured device or XDG state dir).
+    #[arg(long)]
+    credentials: Option<PathBuf>,
+    /// Application name shown in Input's authorization prompt (default: Beckon).
+    #[arg(long)]
+    application_name: Option<String>,
 }
 
 #[derive(Args)]
 struct FocusArgs {
-    /// Logical Beckon slot, for example f4.
+    /// Configured binding id, for example key4.
     #[arg(long)]
     key: String,
 }
 
 #[derive(Subcommand)]
 enum CreatorMicroCommand {
+    /// Check configured addresses against the device's current keymap (read-only).
+    Check,
     /// Paint every agent state, then highlight a key when it is pressed.
     Demo,
     /// Turn every indicator and the ring off.
@@ -198,6 +235,10 @@ struct CreatorMicroFileArgs {
 enum ConfigCommand {
     /// Parse the configuration without starting the daemon or changing state.
     Check,
+    /// Ask the daemon for its typed, effective configuration model.
+    Show,
+    /// Change the selected theme through the daemon; writes only settings.toml.
+    Theme { name: String },
 }
 
 #[derive(Args)]
@@ -210,12 +251,22 @@ struct BindArgs {
 
 #[derive(Args)]
 struct PaneArgs {
+    /// Explicit pane or block ID. Required when targeting a pane.
     #[arg(long)]
     pane: Option<String>,
-    /// Herdr session owning the pane. Required only when the pane ID exists in
-    /// more than one session.
+    /// Session or source scope to search for the pane ID.
     #[arg(long)]
     session: Option<String>,
+}
+
+impl PaneArgs {
+    fn explicit_target(self) -> Result<(String, Option<String>)> {
+        let pane_id = self
+            .pane
+            .filter(|id| !id.trim().is_empty())
+            .context("an explicit nonblank --pane <id> is required")?;
+        Ok((pane_id, self.session))
+    }
 }
 
 #[derive(Args)]
@@ -294,8 +345,26 @@ struct HidMalformedArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    RuntimeSnapshot {
+        version: u32,
+    },
+    ConfigModel {},
+    SetPresentation {
+        expected_revision: String,
+        change: beckon::settings::PresentationChange,
+    },
+    ReleaseBinding {
+        key: String,
+        reference: BindingTarget,
+    },
+    SetTheme {
+        name: String,
+    },
+    ResetControls {
+        device: String,
+    },
     Bind {
         pane_id: String,
         #[serde(default)]
@@ -315,12 +384,20 @@ enum Request {
     ReleaseKey {
         key: String,
     },
-    ReleaseAll,
-    Status,
-    Refresh,
+    ReleaseAll {},
+    Status {},
+    Refresh {},
     FocusKey {
         key: String,
     },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BindingTarget {
+    source: String,
+    session: String,
+    pane_id: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -334,6 +411,13 @@ fn main() -> Result<()> {
     initialize_tracing();
     match Cli::parse().command {
         CommandLine::Init => config::initialize(),
+        CommandLine::Reset { device } => client(Request::ResetControls { device }),
+        CommandLine::Config {
+            command: ConfigCommand::Show,
+        } => client(Request::ConfigModel {}),
+        CommandLine::Config {
+            command: ConfigCommand::Theme { name },
+        } => client(Request::SetTheme { name }),
         CommandLine::Config {
             command: ConfigCommand::Check,
         } => {
@@ -343,16 +427,15 @@ fn main() -> Result<()> {
         }
         CommandLine::Daemon => daemon(),
         CommandLine::Bind(args) => {
-            let config = config::load()?;
-            let (source, session, pane_id) = bind_target(bind_identity(&config), &args.pane)?;
+            let (pane_id, session) = args.pane.explicit_target()?;
             client(Request::Bind {
                 pane_id,
                 session,
                 key: args.key,
-                source,
+                source: None,
             })
         }
-        CommandLine::Release(args) if args.all => client(Request::ReleaseAll),
+        CommandLine::Release(args) if args.all => client(Request::ReleaseAll {}),
         CommandLine::Release(args) => match args.key {
             Some(key) => {
                 if args.pane.pane.is_some() {
@@ -361,17 +444,21 @@ fn main() -> Result<()> {
                 client(Request::ReleaseKey { key })
             }
             None => {
-                let config = config::load()?;
-                let (source, session, pane_id) = bind_target(bind_identity(&config), &args.pane)?;
+                let (pane_id, session) = args.pane.explicit_target()?;
                 client(Request::ReleasePane {
                     pane_id,
                     session,
-                    source,
+                    source: None,
                 })
             }
         },
-        CommandLine::Status => client(Request::Status),
-        CommandLine::Refresh => client(Request::Refresh),
+        CommandLine::Status => client(Request::Status {}),
+        CommandLine::Keys => {
+            let config = config::load()?;
+            println!("{}", serde_json::to_string_pretty(&config.devices)?);
+            Ok(())
+        }
+        CommandLine::Refresh => client(Request::Refresh {}),
         CommandLine::Terminals(args) => terminals_command(args),
         CommandLine::Adopt(args) => adopt_command(args),
         CommandLine::Forget(args) => forget_command(args),
@@ -379,6 +466,7 @@ fn main() -> Result<()> {
         CommandLine::Hid { command } => hid_command(command),
         CommandLine::ListenKeys => listen_keys(),
         CommandLine::CreatorMicro { command } => creator_micro_command(command),
+        CommandLine::Inputkit { command } => inputkit_command(command),
         CommandLine::Focus(args) => client(Request::FocusKey { key: args.key }),
     }
 }
@@ -411,6 +499,58 @@ fn initialize_tracing() {
         .with_target(false)
         .compact()
         .init();
+}
+
+fn inputkit_command(command: InputkitCommand) -> Result<()> {
+    match command {
+        InputkitCommand::Pair(args) => {
+            let configured_opts = if let Some(ref wanted) = args.device {
+                let cfg = config::load().context("load Beckon configuration for --device")?;
+                let dev = cfg
+                    .devices
+                    .into_iter()
+                    .find(|d| d.definition.adapter == "inputkit" && d.id == *wanted)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no configured inputkit device named {wanted:?}")
+                    })?;
+                Some(beckon::inputkit::options(&dev)?)
+            } else {
+                config::load().ok().and_then(|cfg| {
+                    cfg.devices
+                        .into_iter()
+                        .find(|d| d.definition.adapter == "inputkit")
+                        .and_then(|d| beckon::inputkit::options(&d).ok())
+                })
+            };
+
+            let host = args
+                .host
+                .or_else(|| configured_opts.as_ref().map(|o| o.host.clone()))
+                .unwrap_or_else(|| beckon::inputkit::DEFAULT_HOST.into());
+            let port = args
+                .port
+                .or_else(|| configured_opts.as_ref().map(|o| o.port))
+                .unwrap_or(beckon::inputkit::DEFAULT_PORT);
+            let application_name = args
+                .application_name
+                .or_else(|| configured_opts.as_ref().map(|o| o.application_name.clone()))
+                .unwrap_or_else(|| beckon::inputkit::DEFAULT_APPLICATION_NAME.into());
+            let credentials_path = match args.credentials {
+                Some(path) => path,
+                None => match configured_opts {
+                    Some(ref opts) => opts.credentials_path()?,
+                    None => beckon::inputkit::protocol::default_credentials_path(),
+                },
+            };
+
+            let app_id = beckon::inputkit::pair(&host, port, &application_name, &credentials_path)?;
+            println!(
+                "Paired InputKit applicationId={app_id} and saved 0600 credentials to {}",
+                credentials_path.display()
+            );
+            Ok(())
+        }
+    }
 }
 
 fn hid_command(command: HidCommand) -> Result<()> {
@@ -478,8 +618,14 @@ fn hid_command(command: HidCommand) -> Result<()> {
 /// pressed, so the transport, slot mapping and HID notifications are all
 /// exercised without needing a live Herdr or Rex source.
 fn creator_micro_command(command: CreatorMicroCommand) -> Result<()> {
-    use beckon::creator_micro::{self, Pad};
-    use beckon::render::{AgentState, KeyRender, Motion};
+    use beckon::creator_micro::Pad;
+    use beckon::display::DisplaySink;
+
+    if UnixStream::connect(socket_path()).is_ok() {
+        bail!(
+            "stop beckond before running direct device diagnostics; it owns the HID reader/writer"
+        );
+    }
 
     // Filesystem commands do not need the mutable config and must work even
     // when only the device is attached.
@@ -530,100 +676,52 @@ fn creator_micro_command(command: CreatorMicroCommand) -> Result<()> {
     }
 
     let config = config::load()?;
-    let pad_config = config.outputs.creator_micro.clone();
-    let mut pad = Pad::open()?;
-
-    match command {
-        CreatorMicroCommand::Off => {
-            creator_micro::clear(&mut pad, &pad_config)?;
-            println!("creator-micro: all indicators and ring off");
-            return Ok(());
-        }
-        CreatorMicroCommand::Get(_)
-        | CreatorMicroCommand::Put(_)
-        | CreatorMicroCommand::Verify(_) => {
-            unreachable!("filesystem commands return above")
-        }
-        CreatorMicroCommand::Listen => {
-            println!("creator-micro listen: press any pad key, including the mic key.");
-            println!("Ctrl-C to stop. No lighting is written.");
-            loop {
-                if let Some(event) = pad.poll_event()? {
-                    let action = if event.pressed { "PRESS" } else { "RELEASE" };
-                    let agent = event
-                        .agent
-                        .map(|value| format!("ag={value}"))
-                        .unwrap_or_else(|| "ag=-".into());
-                    println!("  {action:<7} {:<16} {agent}", event.key);
-                }
+    if matches!(command, CreatorMicroCommand::Check) {
+        let device = config
+            .devices
+            .iter()
+            .find(|device| device.definition.adapter == "creator-micro")
+            .context("no Creator Micro configured")?;
+        let mut pad = Pad::open()?;
+        let keymap = beckon::creator_micro_fs::get(&mut pad, "keymap.json")?;
+        beckon::creator_micro::validate_keymap(device, &serde_json::from_slice(&keymap)?)?;
+        println!("configured Creator Micro addresses exist in the current keymap");
+        return Ok(());
+    }
+    if matches!(command, CreatorMicroCommand::Listen) {
+        let mut pad = Pad::open()?;
+        loop {
+            if let Some(frame) = pad.poll_frame_timeout(200)? {
+                println!("{frame}");
             }
         }
-        CreatorMicroCommand::Demo => {}
     }
-
+    if matches!(command, CreatorMicroCommand::Off) {
+        let mut pad = Pad::open()?;
+        pad.send_only(
+            "v.oai.thstatus",
+            json!(
+                (6..=18)
+                    .map(|id| json!({"id":id,"c":0,"b":0.0,"e":0,"s":0.5}))
+                    .collect::<Vec<_>>()
+            ),
+        )?;
+        return Ok(());
+    }
+    let device = config
+        .devices
+        .iter()
+        .find(|device| device.definition.adapter == "creator-micro")
+        .context("no Creator Micro device configured")?;
+    let mut display = beckon::creator_micro::CreatorMicroDisplay::new(device.clone())?;
     let plan = beckon::render::demo_plan(&config.display)?;
-    creator_micro::write_plan(&mut pad, &plan, &pad_config)?;
-
-    println!("creator-micro demo: six slots painted");
-    for (index, slot) in pad_config.slots.iter().enumerate() {
-        let key = plan
-            .keys
-            .get(index)
-            .map_or("?", |render| render.key.as_str());
-        let state = plan
-            .keys
-            .get(index)
-            .and_then(|render| render.state)
-            .map_or("unbound".to_string(), |state| {
-                format!("{state:?}").to_lowercase()
-            });
-        println!("  {key} <- AG{slot:02}  {state}");
-    }
-    println!("Press and hold any of the six top keys. Leave this running.");
-    println!("Ctrl-C stops the writer; the pad then goes dark by design.");
-
-    // AIDEV-NOTE: the firmware drops AG slot overrides when the writing HID
-    // host closes its handle, and ChatGPT rewrites the global keys zone. Keep
-    // re-asserting the frame so the lights survive while this command runs.
-    let mut current_plan = plan.clone();
-    let mut last_write = Instant::now();
-    let refresh_every = Duration::from_secs(2);
+    println!("Demo uses the configured keys and active layer; Ctrl-C to stop.");
     loop {
-        if let Some(event) = pad.poll_event()? {
-            let Some(slot) = event.slot() else {
-                continue;
-            };
-            let Some(index) = pad_config
-                .slots
-                .iter()
-                .position(|candidate| *candidate == slot)
-            else {
-                continue;
-            };
-            let logical = plan.keys.get(index).map_or("?", |key| key.key.as_str());
-            current_plan = plan.clone();
-            if event.pressed {
-                println!("  HOLD    {logical} ({})", event.key);
-                if let Some(render) = current_plan.keys.get_mut(index) {
-                    let done = plan.treatments.for_state(AgentState::Done);
-                    *render = KeyRender {
-                        key: render.key.clone(),
-                        state: Some(AgentState::Done),
-                        color: done.color,
-                        brightness: 1.0,
-                        motion: Motion::Pulse,
-                    };
-                }
-            } else {
-                println!("  RELEASE {logical} ({})", event.key);
-            }
-            creator_micro::write_plan(&mut pad, &current_plan, &pad_config)?;
-            last_write = Instant::now();
+        for event in display.poll_input()? {
+            println!("{event:?}");
         }
-        if last_write.elapsed() >= refresh_every {
-            creator_micro::write_plan(&mut pad, &current_plan, &pad_config)?;
-            last_write = Instant::now();
-        }
+        display.publish(&plan)?;
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -634,7 +732,7 @@ fn preview(args: PreviewArgs) -> Result<()> {
     } else {
         let store = JsonBindingStore::from_environment();
         let sources = cli_sources(&config)?;
-        let bindings = BindingService::new(&store, &sources);
+        let bindings = BindingService::new(&store, &sources).with_keys(&config.bindings);
         beckon::render::render(&config.display, &bindings.status()?)?
     };
     if args.json {
@@ -761,36 +859,26 @@ fn terminal_link(config: &config::Config) -> Result<TerminalLink> {
 }
 
 fn listen_keys() -> Result<()> {
-    // Keep this diagnostic usable before `beckon init`: if configuration is
-    // absent it tests the default Glove80 profile. An existing config is still
-    // fully validated before its input profiles are used.
-    let input_profiles = if config::path().exists() {
-        config::load()?.input.enabled_profiles()?
-    } else {
-        vec![InputProfile::default()]
-    };
+    let config = config::load()?;
     let event_loop = background_event_loop();
     let manager = GlobalHotKeyManager::new().context("initialize macOS global hotkeys")?;
-    let input = register_input(&input_profiles, &manager)?;
-    info!(profiles = %input_diagnostic(&input_profiles), "input listener registered shortcuts");
-    eprintln!("beckon inputs: {}", input_diagnostic(&input_profiles));
-    eprintln!("Listening for Beckon F keys. Press Control-C to stop.");
+    let input = ConfiguredInput::register(&config.devices, &manager)?;
+    eprintln!("Listening for configured shortcuts. Press Control-C to stop.");
     eprintln!("Logging presses to {}", key_event_log_path().display());
     let receiver = GlobalHotKeyEvent::receiver();
     event_loop.run(move |_event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         while let Ok(event) = receiver.try_recv() {
             debug!(hotkey_id = event.id, state = ?event.state, "received global hotkey event");
-            let Some(binding) = input.pressed(&event) else {
+            let Some((address, pressed)) = input.event(&event) else {
                 debug!(hotkey_id = event.id, "ignored unowned global hotkey event");
                 continue;
             };
-            info!(
-                key = binding.key,
-                physical = binding.description,
-                "routed input to logical key"
+            let line = key_event_line(
+                &address.device,
+                &address.address,
+                if pressed { "press" } else { "release" },
             );
-            let line = key_event_line(binding.key, binding.description, "listener");
             print!("{line}");
             let _ = std::io::stdout().flush();
             if let Err(error) = append_key_event(&line) {
@@ -815,38 +903,6 @@ fn key_event_line(key: &str, description: &str, source: &str) -> String {
     format!("{timestamp}\t{key}\t{}\t{source}\n", description)
 }
 
-fn register_input(
-    profiles: &[InputProfile],
-    manager: &GlobalHotKeyManager,
-) -> Result<RegisteredInput> {
-    let glove80 = Glove80HotkeyInput;
-    let macbook = MacbookFunctionKeyInput;
-    let adapters = profiles
-        .iter()
-        .map(|profile| match profile {
-            InputProfile::Glove80 => &glove80 as &dyn InputAdapter,
-            InputProfile::MacbookFunctionKeys => &macbook as &dyn InputAdapter,
-        })
-        .collect::<Vec<_>>();
-    register_adapters(&adapters, manager)
-}
-
-fn input_diagnostic(profiles: &[InputProfile]) -> String {
-    profiles
-        .iter()
-        .map(|profile| profile.name())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn focus_result_line(key: &str, result: &str) -> String {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock is before Unix epoch")
-        .as_millis();
-    format!("{timestamp}\t{key}\tfocus-{result}\tdaemon\n")
-}
-
 fn append_key_event(line: &str) -> Result<()> {
     let path = key_event_log_path();
     let directory = path.parent().expect("key event log has a parent");
@@ -859,58 +915,6 @@ fn append_key_event(line: &str) -> Result<()> {
     log.write_all(line.as_bytes())
         .and_then(|_| log.flush())
         .with_context(|| format!("write {}", path.display()))
-}
-
-fn current_pane(explicit: Option<String>) -> Result<String> {
-    explicit
-        .or_else(|| env::var("HERDR_PANE_ID").ok())
-        .context("no pane supplied; use --pane <PANE_ID> or run inside a Herdr pane")
-}
-
-/// Resolve `beckon bind` from a configured source's identity environment
-/// variables before falling back to Herdr's `HERDR_PANE_ID`. Rex terminals
-/// export `REX_SESSION` / `REX_BLOCK`, which are declared in `[sources]`.
-fn bind_identity(config: &config::Config) -> Option<AgentRef> {
-    config
-        .sources
-        .iter()
-        .map(|source| beckon::command_source::CommandSource::new(source.clone()))
-        .find_map(|source| AgentSource::current_identity(&source))
-}
-
-/// Resolve the pane a `bind`/`release` request targets.
-///
-/// An explicit `--pane` or `--session` always wins over a source's identity
-/// session and id, which can be stale when a terminal is recycled into a new
-/// session or block. The identity's source is a stable config id, so it is
-/// preserved on that path. With no identity None is the genuine Herdr fallback.
-/// Only when no explicit target is given do we fall back to the identity's
-/// whole reference, and then to `current_pane()` (HERDR_PANE_ID) as the last
-/// resort.
-///
-/// Returns `(source, session, pane_id)` for the daemon request.
-fn bind_target(
-    identity: Option<AgentRef>,
-    pane: &PaneArgs,
-) -> Result<(Option<String>, Option<String>, String)> {
-    if pane.pane.is_some() || pane.session.is_some() {
-        // Keep the identity's source (a config id) valid even when its session
-        // and pane id are stale. Without an identity, None is intentional.
-        let source = identity.as_ref().map(|identity| identity.source.clone());
-        return Ok((
-            source,
-            pane.session.clone(),
-            current_pane(pane.pane.clone())?,
-        ));
-    }
-    if let Some(identity) = identity {
-        return Ok((
-            Some(identity.source),
-            Some(identity.session),
-            identity.pane_id,
-        ));
-    }
-    Ok((None, None, current_pane(None)?))
 }
 
 fn socket_path() -> PathBuf {
@@ -927,6 +931,7 @@ fn socket_path() -> PathBuf {
 }
 
 fn daemon() -> Result<()> {
+    beckon::input_diagnostics::startup();
     let config = config::load()?;
     let path = socket_path();
     if let Some(directory) = path.parent()
@@ -954,123 +959,80 @@ fn daemon() -> Result<()> {
 
     // AIDEV-NOTE: macOS requires global-hotkey and Tao's event loop on the main
     // thread. Socket polling keeps binding mutation serialized in this daemon.
-    let sources = build_sources(&config)?;
-    info!(
-        sources = %config.sources.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", "),
-        "daemon configured agent sources"
-    );
-    let terminal = terminal::from_config(&config.terminal)?;
-    if let Some(link) = &terminal {
-        info!(
-            backend = link.backend().id(),
-            "terminal surface backend configured"
-        );
-    }
-    let output_ids = config.outputs.ids();
-    let mut displays = DisplaySet::from_config(&config.outputs)?;
-    // AIDEV-NOTE: resolve physical AG ids to logical keys from explicit config
-    // only. `slots` and `display.keys` are paired positionally by write_plan,
-    // so a press focuses exactly the key whose LED it sits under. An AG id
-    // outside this list (ChatGPT's 0-5, the seven other keys, the mic key) has
-    // no mapping and is ignored. Nothing here is derived or defaulted.
-    let pad_key_map: Vec<(u8, String)> = config
-        .outputs
-        .creator_micro
-        .slots
-        .iter()
-        .copied()
-        .zip(config.display.keys.iter().map(|key| key.id.clone()))
-        .collect();
-    let mut last_render_error = None;
-    let mut presentation = PresentationPublisher::default();
-    let mut last_presentation_error = None;
+    let displays = DisplaySet::from_config(&config)?;
+    let switches: Switches<SystemEmitter> =
+        Switches::new(&config.devices, SystemEmitter::default())?;
     let event_loop = background_event_loop();
     let manager = GlobalHotKeyManager::new().context("initialize macOS global hotkeys")?;
-    let input_profiles = config.input.enabled_profiles()?;
-    let input = register_input(&input_profiles, &manager)?;
-    info!(profiles = %input_diagnostic(&input_profiles), socket = %path.display(), "daemon registered input shortcuts");
-    eprintln!("beckond inputs: {}", input_diagnostic(&input_profiles));
-    info!(
-        outputs = %output_ids.join(", "),
-        "daemon configured display outputs"
-    );
+    let input = ConfiguredInput::register(&config.devices, &manager)?;
+    info!(devices = %config.devices.iter().map(|d| d.id.as_str()).collect::<Vec<_>>().join(", "), "configured devices");
     let receiver = GlobalHotKeyEvent::receiver();
-    let mut confirm = RepeatPressConfirm::default();
-    event_loop.run(move |_event, _, control_flow| {
-        *control_flow =
-            ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(50));
-        while let Ok((stream, _)) = listener.accept() {
-            if let Err(error) = handle_connection(stream, &sources) {
-                eprintln!("request failed: {error:#}");
-            }
+    let jobs = beckon::slow_job::SourceJobs::spawn(|| {
+        let mut executor = beckon::source_jobs::SourceExecutor::default();
+        move |work, deadline| {
+            executor
+                .execute(work, deadline)
+                .map_err(|error| format!("{error:#}"))
         }
-        match publish_display(&config, &sources, &mut displays) {
-            Ok(failures) => {
-                last_render_error = None;
-                for failure in failures {
-                    eprintln!(
-                        "update {} status display: {}",
-                        failure.adapter, failure.message
-                    );
-                }
-            }
-            Err(error) => {
-                let error = format!("{error:#}");
-                if last_render_error.as_deref() != Some(error.as_str()) {
-                    eprintln!("render status display: {error}");
-                    last_render_error = Some(error);
-                }
-            }
+    })?;
+    let mut backend = daemon_backend::State::new(
+        config,
+        switches,
+        displays,
+        jobs,
+        JsonBindingStore::from_environment(),
+    )?;
+    // Listener/config/input ownership is established before explicit startup.
+    backend.start()?;
+    let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stopping.clone();
+    ctrlc::set_handler(move || flag.store(true, std::sync::atomic::Ordering::SeqCst))?;
+    event_loop.run(move |event, _, control_flow| {
+        if stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            backend.stop();
+            let _ = fs::remove_file(&path);
+            *control_flow = ControlFlow::Exit;
+            return;
         }
-        match presentation.sync(&sources) {
-            Ok(_) => last_presentation_error = None,
-            Err(error) => {
-                let error = format!("{error:#}");
-                if last_presentation_error.as_deref() != Some(error.as_str()) {
-                    eprintln!("update Herdr pane presentation: {error}");
-                    last_presentation_error = Some(error);
-                }
-            }
+        if !matches!(event, tao::event::Event::MainEventsCleared) {
+            return;
         }
-        while let Ok(event) = receiver.try_recv() {
-            debug!(hotkey_id = event.id, state = ?event.state, "received global hotkey event");
-            if let Some(binding) = input.pressed(&event) {
-                route_key(
-                    binding.key,
-                    binding.description,
-                    &config,
-                    &sources,
-                    terminal.as_ref(),
-                    &mut confirm,
-                );
-            }
-        }
-        let (pad_events, pad_failures) = displays.poll_input();
-        for failure in pad_failures {
-            eprintln!("poll {} input: {}", failure.adapter, failure.message);
-        }
-        for event in pad_events {
-            // Only a press focuses. Releases, macro keys and the mic key carry
-            // no AG slot, and AG ids outside the declared slots are ignored.
-            if !event.pressed {
-                continue;
-            }
-            let Some(slot) = event.slot() else {
-                continue;
+        let now = Instant::now();
+        let mut host: BTreeMap<_, Vec<_>> = backend
+            .config
+            .devices
+            .iter()
+            .filter(|device| matches!(device.definition.adapter.as_str(), "hotkeys" | "glove80"))
+            .map(|device| (device.id.clone(), Vec::new()))
+            .collect();
+        let mut raw = 0;
+        for _ in 0..128 {
+            let Ok(event) = receiver.try_recv() else {
+                break;
             };
-            let Some(key) = pad_key_for_slot(&pad_key_map, slot) else {
-                debug!(slot, key = %event.key, "pad press outside declared indicator slots");
-                continue;
-            };
-            route_key(
-                key,
-                &event.key,
-                &config,
-                &sources,
-                terminal.as_ref(),
-                &mut confirm,
-            );
+            raw += 1;
+            if let Some((address, pressed)) = input.event(&event)
+                && let Some(events) = host.get_mut(&address.device)
+            {
+                events.push(DeviceEvent::Key { address, pressed });
+            }
         }
+        let host = host
+            .into_iter()
+            .map(|(device, events)| beckon::display::DeviceInputBatch {
+                device,
+                completed_at: now,
+                failure: None,
+                batch: beckon::display::InputBatch {
+                    events,
+                    raw_frames: raw,
+                    drained: raw < 128,
+                    continuity: beckon::display::InputContinuity::Continuous,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        *control_flow = ControlFlow::WaitUntil(backend.step(&listener, host));
         let _keep_manager_registered = &manager;
     })
 }
@@ -1084,12 +1046,6 @@ struct PresentationPublisher {
 }
 
 impl PresentationPublisher {
-    fn sync<D: AgentSource>(&mut self, panes: &D) -> Result<bool> {
-        let store = JsonBindingStore::from_environment();
-        let presentation = BindingService::new(&store, panes).panes()?;
-        self.publish(panes, presentation)
-    }
-
     fn publish<D: AgentSource>(
         &mut self,
         panes: &D,
@@ -1133,48 +1089,47 @@ fn pane_reference(pane: &AgentPresentation) -> AgentRef {
     )
 }
 
-/// Read the durable binding ledger without mutating it, combine it with the
-/// live pane cache, and send a new transport snapshot only when it matters.
-/// Binding reconciliation remains a CLI/request operation; polling it here
-/// would rewrite the state file and Herdr metadata on every event-loop tick.
-fn publish_display<D>(
-    config: &config::Config,
+#[cfg(test)]
+fn handle_connection<D: AgentSource>(
+    mut stream: UnixStream,
     panes: &D,
+    config: &mut config::Config,
+    switches: &mut Switches<SystemEmitter>,
     displays: &mut DisplaySet,
-) -> Result<Vec<beckon::display::DisplayFailure>>
-where
-    D: AgentSource,
-{
-    let store = JsonBindingStore::from_environment();
-    let state = store.load()?.unwrap_or(BindingState {
-        state_version: STATE_VERSION,
-        bindings: Vec::new(),
-    });
-    let panes_by_id = panes.panes()?;
-    let bindings = state
-        .bindings
-        .into_iter()
-        .filter_map(|binding| {
-            panes_by_id
-                .iter()
-                .find(|pane| binding.matches_agent(pane))
-                .cloned()
-                .map(|pane| (binding, pane))
-        })
-        .collect::<Vec<_>>();
-    let plan = beckon::render::render(&config.display, &bindings)?;
-    Ok(displays.publish(&plan))
-}
-
-fn handle_connection<D: AgentSource>(mut stream: UnixStream, panes: &D) -> Result<()> {
+) -> Result<()> {
     configure_client_stream(&stream)?;
     let mut line = String::new();
     BufReader::new(stream.try_clone()?).read_line(&mut line)?;
     let response = match serde_json::from_str::<Request>(&line) {
-        Ok(request) => match dispatch(request, panes) {
+        Ok(request) => match match request {
+            Request::ResetControls { device } => {
+                if config.devices.iter().any(|d| d.id == device) {
+                    switches
+                        .reset_device(&device)
+                        .map(|()| json!({"reset":device}))
+                } else {
+                    Err(anyhow::anyhow!("unknown device {device:?}"))
+                }
+            }
+            request => {
+                let presentation_changed = matches!(
+                    request,
+                    Request::SetPresentation { .. } | Request::SetTheme { .. }
+                );
+                dispatch_config(request, panes, config).and_then(|data| {
+                    if presentation_changed {
+                        switches.refresh_presentation(&config.devices);
+                        displays.refresh_presentation(&config.devices).context(
+                            "settings saved, but display refresh failed; refresh the model before retrying",
+                        )?;
+                    }
+                    Ok(data)
+                })
+            }
+        } {
             Ok(data) => Response::Ok { data },
             Err(error) => Response::Error {
-                message: error.to_string(),
+                message: format!("{error:#}"),
             },
         },
         Err(error) => Response::Error {
@@ -1185,6 +1140,7 @@ fn handle_connection<D: AgentSource>(mut stream: UnixStream, panes: &D) -> Resul
     Ok(())
 }
 
+#[cfg(test)]
 fn configure_client_stream(stream: &UnixStream) -> Result<()> {
     // AIDEV-NOTE: The nonblocking listener yields nonblocking accepted streams
     // on macOS. Large status responses otherwise stop at the socket buffer
@@ -1223,10 +1179,45 @@ fn client(request: Request) -> Result<()> {
     }
 }
 
-fn dispatch<D: AgentSource>(request: Request, panes: &D) -> Result<Value> {
+#[cfg(test)]
+fn dispatch_config<D: AgentSource>(
+    request: Request,
+    panes: &D,
+    config: &mut config::Config,
+) -> Result<Value> {
     let store = JsonBindingStore::from_environment();
-    let bindings = BindingService::new(&store, panes);
+    dispatch_config_with_store(request, panes, config, &store)
+}
+fn dispatch_config_with_store<D: AgentSource>(
+    request: Request,
+    panes: &D,
+    config: &mut config::Config,
+    store: &dyn BindingStore,
+) -> Result<Value> {
+    let bindings = BindingService::new(store, panes).with_keys(&config.bindings);
     match request {
+        Request::RuntimeSnapshot { .. } => {
+            bail!("runtime snapshot must use the cached daemon projection")
+        }
+        Request::ConfigModel {} => Ok(serde_json::to_value(config.model()?)?),
+        Request::SetPresentation {
+            expected_revision,
+            change,
+        } => Ok(serde_json::to_value(
+            config.set_presentation(&expected_revision, change)?,
+        )?),
+        Request::ReleaseBinding { key, reference } => {
+            panes.refresh();
+            let reference =
+                AgentRef::for_source(reference.source, reference.session, reference.pane_id);
+            let released = bindings.release_binding(&key, &reference)?;
+            Ok(json!({"key":key,"changed":released.is_some()}))
+        }
+        Request::SetTheme { name } => {
+            config.set_theme(&name)?;
+            Ok(json!({"theme":name}))
+        }
+        Request::ResetControls { .. } => bail!("reset must be handled by the device owner"),
         Request::Bind {
             pane_id,
             session,
@@ -1261,11 +1252,11 @@ fn dispatch<D: AgentSource>(request: Request, panes: &D) -> Result<Value> {
                 "changed": released.is_some(),
             }))
         }
-        Request::ReleaseAll => {
+        Request::ReleaseAll {} => {
             let released = bindings.release_all()?;
             Ok(json!({"released": released.len(), "bindings": released}))
         }
-        Request::Refresh => {
+        Request::Refresh {} => {
             // Clearing the caches makes the daemon's render tick (which runs
             // again in this same event-loop iteration) re-list every source and
             // republish the display from current state instead of a stale
@@ -1273,55 +1264,63 @@ fn dispatch<D: AgentSource>(request: Request, panes: &D) -> Result<Value> {
             panes.refresh();
             Ok(json!({ "refreshed": true }))
         }
-        Request::FocusKey { key } => {
-            let pane = bindings.pane_for_key(&key)?;
-            panes.focus_pane(&pane)?;
-            Ok(json!({
-                "key": key,
-                "source": pane.source,
-                "scope": pane.session,
-                "id": pane.pane_id,
-            }))
-        }
-        Request::Status => Ok(json!({
-            "bindings": bindings.status()?.into_iter().map(|(binding, pane)| json!({
-                "key": binding.key,
-                "source": binding.source,
-                "session": binding.session,
-                "pane": pane,
-            })).collect::<Vec<_>>(),
-            "panes": bindings.panes()?,
-        })),
+        Request::FocusKey { .. } => bail!("navigation must use the command-only daemon job"),
+        Request::Status {} => bail!("status must use the read-only cached daemon projection"),
     }
 }
 
-/// Resolve a client-supplied pane reference. With an explicit `--session`, the
-/// source-qualified reference is built directly. Without both a session and a
-/// source, the pane ID is looked up across every live source, so a pane from a
-/// non-default integration is still found; the matched pane's own reference
-/// carries its real source. An ambiguous ID still asks for `--session`.
+/// Resolve a pane across live sources, optionally narrowed by session/scope.
+/// Older clients can still send a source-qualified reference.
 fn resolve_pane<D: AgentSource>(
     panes: &D,
     session: Option<String>,
     pane_id: &str,
     source: Option<&str>,
 ) -> Result<AgentRef> {
-    if let Some(session) = session {
-        return Ok(AgentRef::for_source(
-            source.unwrap_or(beckon::core::DEFAULT_SOURCE),
-            session,
-            pane_id,
-        ));
+    if let (Some(source), Some(session)) = (source, session.as_deref()) {
+        return Ok(AgentRef::for_source(source, session, pane_id));
     }
+    // A partial source listing cannot establish that an unqualified target is unique.
     let matches = panes
         .panes()?
         .into_iter()
-        .filter(|pane| pane.pane_id == pane_id && source.is_none_or(|source| pane.source == source))
+        .filter(|pane| {
+            pane.pane_id == pane_id
+                && source.is_none_or(|source| pane.source == source)
+                && session
+                    .as_ref()
+                    .is_none_or(|session| pane.session == *session)
+        })
         .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [] => bail!("pane {pane_id} no longer exists in any managed session"),
-        [pane] => Ok(pane.reference()),
-        many => {
+    match (matches.as_slice(), session.as_deref()) {
+        ([], Some(session)) => bail!("pane {pane_id} no longer exists in session {session}"),
+        ([], None) => bail!("pane {pane_id} no longer exists in any managed session"),
+        ([pane], _) => Ok(pane.reference()),
+        (many, session) => {
+            let mut sources_by_session = BTreeMap::<_, BTreeSet<_>>::new();
+            for pane in many {
+                sources_by_session
+                    .entry(pane.session.as_str())
+                    .or_default()
+                    .insert(pane.source.as_str());
+            }
+            let collisions = sources_by_session
+                .into_iter()
+                .filter(|(_, sources)| sources.len() > 1)
+                .map(|(session, sources)| {
+                    let names = sources.into_iter().collect::<Vec<_>>().join(", ");
+                    format!("session {session} (sources: {names})")
+                })
+                .collect::<Vec<_>>();
+            if !collisions.is_empty() {
+                let collisions = collisions.join("; ");
+                bail!(
+                    "pane {pane_id} is ambiguous across sources in {collisions}; --session cannot distinguish those matches"
+                );
+            }
+            if let Some(session) = session {
+                bail!("pane {pane_id} matches multiple agents in session {session}");
+            }
             let sessions = many
                 .iter()
                 .map(|pane| pane.session.as_str())
@@ -1332,33 +1331,11 @@ fn resolve_pane<D: AgentSource>(
     }
 }
 
-/// Build every configured agent integration as one routing source set.
-/// Herdr is optional once at least one `[sources]` entry exists, so a Rex-only
-/// setup can still drive the pad when Herdr is not running.
-fn build_sources(config: &config::Config) -> Result<beckon::source_set::SourceSet> {
-    let mut sources: Vec<Box<dyn AgentSource>> = Vec::new();
-    match live_directories(config) {
-        Ok(herdr) => sources.push(Box::new(herdr)),
-        Err(error) if config.sources.is_empty() => return Err(error),
-        Err(error) => {
-            eprintln!("beckond: Herdr unavailable, continuing with configured sources: {error:#}")
-        }
-    }
-    for source in &config.sources {
-        sources.push(Box::new(beckon::command_source::CommandSource::new(
-            source.clone(),
-        )));
-    }
-    Ok(beckon::source_set::SourceSet::new(sources))
-}
-
 /// One-shot equivalent for read-only CLI commands such as `beckon preview`.
 fn cli_sources(config: &config::Config) -> Result<beckon::source_set::SourceSet> {
     let mut sources: Vec<Box<dyn AgentSource>> = Vec::new();
-    match cli_directories(config) {
-        Ok(herdr) => sources.push(Box::new(herdr)),
-        Err(error) if config.sources.is_empty() => return Err(error),
-        Err(error) => eprintln!("beckon: Herdr unavailable: {error:#}"),
+    if config.herdr.enabled {
+        sources.push(Box::new(cli_directories(config)?));
     }
     for source in &config.sources {
         sources.push(Box::new(beckon::command_source::CommandSource::new(
@@ -1366,32 +1343,6 @@ fn cli_sources(config: &config::Config) -> Result<beckon::source_set::SourceSet>
         )));
     }
     Ok(beckon::source_set::SourceSet::new(sources))
-}
-
-/// Build the live session router used by the daemon.
-fn live_directories(config: &config::Config) -> Result<SessionRouter<LivePaneDirectory>> {
-    let sessions = discover_sessions(
-        config.herdr.socket.as_deref(),
-        config.herdr.allowed_sessions(),
-    );
-    if sessions.is_empty() {
-        bail!("no reachable Herdr sessions; start Herdr or check the [herdr] configuration");
-    }
-    let mut directories = std::collections::BTreeMap::new();
-    for session in sessions {
-        match LivePaneDirectory::start(session.clone(), &config.herdr.cli) {
-            Ok(directory) => {
-                directories.insert(session.name.clone(), directory);
-            }
-            Err(error) => {
-                eprintln!("beckond: skipping session {}: {error:#}", session.name);
-            }
-        }
-    }
-    if directories.is_empty() {
-        bail!("no Herdr session accepted a connection; check the [herdr] configuration");
-    }
-    Ok(SessionRouter::new(directories))
 }
 
 /// Build the one-shot CLI session router used by read-only commands.
@@ -1416,147 +1367,11 @@ fn cli_directories(config: &config::Config) -> Result<SessionRouter<HerdrCli>> {
 /// Resolve a physical AG id to the logical key declared for that slot. Returns
 /// `None` for ids the configuration does not claim (ChatGPT's 0-5, the seven
 /// other physical keys, the mic key), so those presses never focus anything.
+#[cfg(test)]
 fn pad_key_for_slot(map: &[(u8, String)], slot: u8) -> Option<&str> {
     map.iter()
         .find(|(id, _)| *id == slot)
         .map(|(_, key)| key.as_str())
-}
-
-/// Route one logical key activation from any physical input (a global hotkey
-/// or a Creator Micro AG press) through the same navigation/confirmation path.
-/// Physical adapters only resolve a key; they never decide what the key does.
-fn route_key<D: AgentSource>(
-    key: &str,
-    physical: &str,
-    config: &config::Config,
-    sources: &D,
-    terminal: Option<&TerminalLink>,
-    confirm: &mut RepeatPressConfirm,
-) {
-    info!(key, physical, "routed input to logical key");
-    if let Err(error) = append_key_event(&key_event_line(key, physical, "daemon")) {
-        eprintln!("record {key}: {error:#}");
-    }
-    let now = Instant::now();
-    let target = pane_for_key(key, sources);
-    let confirmed = config.actions.confirm.enabled
-        && target.as_ref().is_ok_and(|pane| {
-            confirm.take_if_ready(key, pane, pane_is_focused(sources, pane), now)
-        });
-    if confirmed {
-        info!(key, "repeat press confirmed configured action");
-        let keys = config
-            .actions
-            .confirm
-            .keys
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let result = target.and_then(|pane| sources.send_keys(&pane, &keys));
-        match result {
-            Ok(()) => {
-                info!(key, "configured action completed");
-                if let Err(error) = append_key_event(&focus_result_line(key, "confirm-ok")) {
-                    eprintln!("record confirmation {key}: {error:#}");
-                }
-            }
-            Err(error) => {
-                warn!(key, error = %format!("{error:#}"), "configured action failed");
-                if let Err(record_error) =
-                    append_key_event(&focus_result_line(key, "confirm-error"))
-                {
-                    eprintln!("record confirmation {key}: {record_error:#}");
-                }
-                eprintln!("confirm {key}: {error:#}");
-            }
-        }
-    } else {
-        match focus_key(key, config, sources, terminal) {
-            Ok(()) => {
-                info!(key, "navigation completed");
-                if config.actions.confirm.enabled
-                    && let Ok(pane) = target
-                {
-                    confirm.arm(
-                        key,
-                        &pane,
-                        Duration::from_millis(config.actions.confirm.repeat_press_ms),
-                        now,
-                    );
-                }
-                if let Err(error) = append_key_event(&focus_result_line(key, "ok")) {
-                    eprintln!("record focus {key}: {error:#}");
-                }
-            }
-            Err(error) => {
-                warn!(key, error = %format!("{error:#}"), "navigation failed");
-                if let Err(record_error) = append_key_event(&focus_result_line(key, "error")) {
-                    eprintln!("record focus {key}: {record_error:#}");
-                }
-                eprintln!("focus {key}: {error:#}");
-            }
-        }
-    }
-}
-
-fn focus_key<D: AgentSource>(
-    key: &str,
-    config: &config::Config,
-    panes: &D,
-    terminal: Option<&TerminalLink>,
-) -> Result<()> {
-    let span = info_span!("focus_bound_pane", key);
-    let _entered = span.enter();
-    let pane = pane_for_key(key, panes)?;
-    info!(session = %pane.session, pane_id = %pane.pane_id, "resolved bound pane");
-    // Raising the adopted surface is best effort: a missing record, a changed
-    // backend, or a stale handle warns and degrades to command + pane focus.
-    // Beckon never guesses a replacement surface.
-    // AIDEV-NOTE: the legacy [focus] command and adopted terminal surface are
-    // Herdr's window-manager integration. Other sources bring their own host
-    // forward through their configured `activate` command inside focus_pane,
-    // so running the Herdr path here would raise the wrong application.
-    let herdr = pane.source == beckon::core::DEFAULT_SOURCE;
-    let mut raised = None;
-    if herdr && let Some(link) = terminal {
-        match link.raise_for_session(&pane.session) {
-            Ok(outcome) => raised = outcome,
-            Err(error) => {
-                let error = format!("{error:#}");
-                warn!(session = %pane.session, error = %error, "adopted terminal surface not raised");
-                eprintln!("focus {key}: {error}");
-            }
-        }
-    }
-    if herdr {
-        let context = FocusContext {
-            key,
-            pane: &pane,
-            terminal_handle: raised.as_ref(),
-        };
-        CommandFocus::new(&config.focus).focus_terminal(&context)?;
-        info!("terminal focus integration completed");
-    }
-    debug!(pane = %pane, source = %pane.source, "requesting agent focus");
-    panes.focus_pane(&pane)?;
-    info!(pane = %pane, "agent focus completed");
-    Ok(())
-}
-
-fn pane_for_key<D: AgentSource>(key: &str, panes: &D) -> Result<AgentRef> {
-    let store = JsonBindingStore::from_environment();
-    BindingService::new(&store, panes).pane_for_key(key)
-}
-
-fn pane_is_focused<D: AgentSource>(panes: &D, pane: &AgentRef) -> bool {
-    panes
-        .panes()
-        .map(|panes| {
-            panes
-                .into_iter()
-                .any(|candidate| candidate.matches(pane) && candidate.focused)
-        })
-        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1570,6 +1385,12 @@ mod tests {
 
     use super::*;
     use clap::CommandFactory;
+
+    fn dispatch<D: AgentSource>(request: Request, panes: &D) -> Result<Value> {
+        let mut config: config::Config = toml::from_str(include_str!("../templates/config.toml"))?;
+        config.bindings = (1..=10).map(|n| format!("f{n}")).collect();
+        dispatch_config(request, panes, &mut config)
+    }
 
     fn help_for(args: &[&str]) -> String {
         let mut command = Cli::command();
@@ -1594,13 +1415,16 @@ mod tests {
     fn binding_and_release_help_explain_explicit_registration() {
         let bind_help = help_for(&["bind"]);
         assert!(bind_help.contains("Beckon never auto-registers agents"));
-        assert!(bind_help.contains("REX_SESSION + REX_BLOCK"));
-        assert!(bind_help.contains("--key f1"));
+        assert!(bind_help.contains("nonblank `--pane <id>`"));
+        assert!(bind_help.contains("Inherited identity environment variables"));
+        assert!(bind_help.contains("--key key1"));
         assert!(bind_help.contains("release it first"));
 
         let release_help = help_for(&["release"]);
         assert!(release_help.contains("does not close a pane or control an agent"));
         assert!(release_help.contains("--session"));
+        assert!(release_help.contains("nonblank `--pane <id>`"));
+        assert!(release_help.contains("--all"));
     }
 
     #[test]
@@ -1637,11 +1461,13 @@ mod tests {
         pane_gone: bool,
         panes: Vec<beckon::core::Agent>,
         refreshes: Cell<usize>,
+        unavailable_source: Option<&'static str>,
     }
 
     impl AgentSource for RecordingDirectory {
         fn id(&self) -> &str {
-            beckon::core::DEFAULT_SOURCE
+            self.unavailable_source
+                .unwrap_or(beckon::core::DEFAULT_SOURCE)
         }
 
         fn refresh(&self) {
@@ -1649,6 +1475,9 @@ mod tests {
         }
 
         fn panes(&self) -> Result<Vec<beckon::core::Agent>> {
+            if let Some(source) = self.unavailable_source {
+                bail!("source {source} unavailable");
+            }
             Ok(self.panes.clone())
         }
 
@@ -1737,7 +1566,7 @@ mod tests {
             "{missing}"
         );
 
-        // An explicit session bypasses the search entirely.
+        // An explicit session narrows the search.
         assert_eq!(
             resolve_pane(&directory, Some("agent-workspace".into()), "w1:p1", None).unwrap(),
             AgentRef::new("agent-workspace", "w1:p1")
@@ -1853,10 +1682,67 @@ mod tests {
     }
 
     #[test]
-    fn describes_enabled_input_profiles_at_startup() {
+    fn configured_key_inspection_is_a_cli_command() {
+        assert!(matches!(
+            Cli::try_parse_from(["beckon", "keys"]).unwrap().command,
+            CommandLine::Keys
+        ));
+    }
+
+    #[test]
+    fn configuration_socket_round_trip_validates_and_fences_colour_updates() {
+        struct Temporary(PathBuf);
+        impl Drop for Temporary {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Temporary(env::temp_dir().join(format!(
+                "beckon-ui-rpc-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )));
+        fs::create_dir(&directory.0).unwrap();
+        let path = directory.0.join("config.toml");
+        fs::write(&path, include_str!("../templates/config.toml")).unwrap();
+        let mut config = config::load_at(&path).unwrap();
+        let exchange = |request: Value, config: &mut config::Config| -> Value {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            writeln!(client, "{request}").unwrap();
+            let mut switches = Switches::new(&[], SystemEmitter::default()).unwrap();
+            handle_connection(
+                server,
+                &RecordingDirectory::default(),
+                config,
+                &mut switches,
+                &mut DisplaySet::default(),
+            )
+            .unwrap();
+            let mut reply = String::new();
+            BufReader::new(client).read_line(&mut reply).unwrap();
+            serde_json::from_str(&reply).unwrap()
+        };
+        let model = exchange(json!({"op":"config_model"}), &mut config);
+        let revision = model["data"]["revision"].clone();
+        assert_eq!(model["data"]["capabilities"]["binding_release_guard"], true);
+        let request = json!({"op":"set_presentation","expected_revision":revision,"change":{"kind":"theme_state","theme":"status","state":"working","treatment":{"color":"#123456","brightness":0.6,"motion":"breathe"}}});
+        let success = exchange(request.clone(), &mut config);
+        assert_eq!(success["type"], "ok");
         assert_eq!(
-            input_diagnostic(&[InputProfile::Glove80, InputProfile::MacbookFunctionKeys]),
-            "glove80, macbook-function-keys"
+            success["data"]["display"]["themes"]["status"]["working"]["color"],
+            "#123456"
+        );
+        assert_eq!(exchange(request, &mut config)["type"], "error");
+        let invalid = exchange(json!({"op":"config_model","typo":true}), &mut config);
+        assert_eq!(invalid["type"], "error");
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"op":"release_binding","key":"key1","reference":{"pane_id":"p1"}})
+            )
+            .is_err()
         );
     }
 
@@ -1885,35 +1771,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_pane_beats_a_stale_env_identity() {
-        let cli = Cli::try_parse_from(["beckon", "bind", "--pane", "block:good"]).unwrap();
-        let CommandLine::Bind(args) = cli.command else {
-            panic!("expected bind command");
-        };
-        // A resolved identity can be stale (e.g. identity env vars left over
-        // from a recycled terminal). An explicit --pane must win over its
-        // session/id, but the stable source id is preserved.
-        let stale_identity = AgentRef::for_source("rex", "session:X", "block:stale");
-        let (source, session, pane_id) = bind_target(Some(stale_identity), &args.pane).unwrap();
-        assert_eq!(pane_id, "block:good");
-        assert_eq!(source.as_deref(), Some("rex"));
-        assert_eq!(session, None);
-    }
-
-    #[test]
-    fn env_identity_is_used_only_without_an_explicit_target() {
-        let cli = Cli::try_parse_from(["beckon", "bind"]).unwrap();
-        let CommandLine::Bind(args) = cli.command else {
-            panic!("expected bind command");
-        };
-        let identity = AgentRef::for_source("rex", "session:X", "block:current");
-        let (source, session, pane_id) = bind_target(Some(identity), &args.pane).unwrap();
-        assert_eq!(pane_id, "block:current");
-        assert_eq!(source.as_deref(), Some("rex"));
-        assert_eq!(session.as_deref(), Some("session:X"));
-    }
-
-    #[test]
     fn parses_the_refresh_subcommand() {
         assert!(matches!(
             Cli::try_parse_from(["beckon", "refresh"]).unwrap().command,
@@ -1927,7 +1784,7 @@ mod tests {
             panes: vec![pane("default", "p1", false)],
             ..Default::default()
         };
-        let data = dispatch(Request::Refresh, &directory).unwrap();
+        let data = dispatch(Request::Refresh {}, &directory).unwrap();
         assert_eq!(directory.refreshes.get(), 1);
         assert_eq!(data, json!({ "refreshed": true }));
     }
@@ -1988,65 +1845,97 @@ mod tests {
     }
 
     #[test]
-    fn bind_full_path_resolves_non_default_source_with_no_identity() {
+    fn bind_and_release_resolve_non_default_source_with_or_without_session() {
         let _state = IsolatedState::new();
-        let directory = RecordingDirectory {
-            panes: vec![rex_pane("session:1", "block:x")],
-            ..Default::default()
-        };
-        // No identity env: bind_target keeps source = None, session = None.
-        // resolve_pane must still find the "rex" pane across all sources.
-        let pane_args = PaneArgs {
-            pane: Some("block:x".into()),
-            session: None,
-        };
-        let (source, session, pane_id) = bind_target(None, &pane_args).unwrap();
-        assert_eq!(source, None);
-        assert_eq!(session, None);
+        for (session, panes) in [
+            (None, vec![rex_pane("session:1", "block:x")]),
+            (
+                Some("session:1".to_owned()),
+                vec![
+                    pane("default", "block:x", false),
+                    rex_pane("session:1", "block:x"),
+                ],
+            ),
+        ] {
+            let directory = RecordingDirectory {
+                panes,
+                ..Default::default()
+            };
+            let bound = dispatch(
+                Request::Bind {
+                    pane_id: "block:x".into(),
+                    session: session.clone(),
+                    key: None,
+                    source: None,
+                },
+                &directory,
+            )
+            .unwrap();
+            assert_eq!(bound["changed"], json!(true));
+            assert_eq!(bound["key"], json!("f1"));
+            let state = JsonBindingStore::from_environment()
+                .load()
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.bindings[0].source, "rex");
 
-        let data = dispatch(
-            Request::Bind {
-                pane_id,
-                session,
-                key: None,
-                source,
-            },
-            &directory,
-        )
-        .unwrap();
-        assert_eq!(data["changed"], json!(true));
-        assert_eq!(data["key"], json!("f1"));
+            let released = dispatch(
+                Request::ReleasePane {
+                    pane_id: "block:x".into(),
+                    session,
+                    source: None,
+                },
+                &directory,
+            )
+            .unwrap();
+            assert_eq!(released["changed"], json!(true));
+            assert_eq!(released["session"], json!("session:1"));
+        }
     }
 
     #[test]
-    fn bind_full_path_resolves_non_default_source_with_identity_and_session() {
-        let _state = IsolatedState::new();
-        let directory = RecordingDirectory {
-            panes: vec![rex_pane("session:1", "block:x")],
+    fn same_session_target_in_multiple_sources_names_sources_without_session_retry() {
+        let mut directory = RecordingDirectory {
+            panes: vec![pane("shared", "x", false), rex_pane("shared", "x")],
             ..Default::default()
         };
-        // A stale identity still contributes its stable source id, and an
-        // explicit --session is honoured on the source-qualified path.
-        let identity = AgentRef::for_source("rex", "stale-scope", "block:old");
-        let pane_args = PaneArgs {
-            pane: Some("block:x".into()),
-            session: Some("session:1".into()),
-        };
-        let (source, session, pane_id) = bind_target(Some(identity), &pane_args).unwrap();
-        assert_eq!(source.as_deref(), Some("rex"));
-        assert_eq!(session.as_deref(), Some("session:1"));
+        for session in [None, Some("shared".into())] {
+            let error = resolve_pane(&directory, session, "x", None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("shared"), "{error}");
+            assert!(error.contains("herdr, rex"), "{error}");
+            assert!(!error.contains("retry with --session"), "{error}");
+        }
 
-        let data = dispatch(
-            Request::Bind {
-                pane_id,
-                session,
-                key: None,
-                source,
-            },
-            &directory,
-        )
-        .unwrap();
-        assert_eq!(data["changed"], json!(true));
-        assert_eq!(data["key"], json!("f1"));
+        // Another session with a unique match does not make the shared pair unique.
+        directory.panes.push(pane("unique", "x", false));
+        let error = resolve_pane(&directory, None, "x", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("herdr, rex"), "{error}");
+        assert!(!error.contains("retry with --session"), "{error}");
+        assert_eq!(
+            resolve_pane(&directory, Some("unique".into()), "x", None).unwrap(),
+            AgentRef::new("unique", "x")
+        );
+    }
+
+    #[test]
+    fn resolver_fails_closed_when_another_source_cannot_list_panes() {
+        let sources = beckon::source_set::SourceSet::new(vec![
+            Box::new(RecordingDirectory {
+                panes: vec![pane("shared", "x", false)],
+                ..Default::default()
+            }),
+            Box::new(RecordingDirectory {
+                unavailable_source: Some("rex"),
+                ..Default::default()
+            }),
+        ]);
+        for session in [None, Some("shared".into())] {
+            let error = resolve_pane(&sources, session, "x", None).unwrap_err();
+            assert_eq!(error.to_string(), "source rex unavailable");
+        }
     }
 }
