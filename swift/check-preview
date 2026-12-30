@@ -20,6 +20,10 @@ run_check() {
     shift
     echo "Checking $name..." >&2
     if ! "$@" >"$out/$name.log" 2>&1; then
+        # Swift Testing can finish successfully after an earlier XCTest failure.
+        # Keep the original assertion visible even on a disposable CI runner.
+        grep -E -m 60 'error:|Test Case .* failed|Test Suite .* failed|recorded an issue|[Ff]atal error|[Ss]ignal [0-9]+' \
+            "$out/$name.log" | cut -c1-600 >&2 || true
         tail -n 35 "$out/$name.log" >&2
         echo "See $out/$name.log" >&2
         exit 1
