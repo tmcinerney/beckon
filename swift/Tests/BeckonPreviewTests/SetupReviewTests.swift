@@ -26,6 +26,9 @@ final class SetupReviewTests: XCTestCase, OffscreenControls {
         try window.captureFixture("verified-edit")
         XCTAssertFalse(text(in: window.host).contains("Save & Review…"))
         try await press("Save", .button, in: window)
+        try await window.waitUntil("the saved edit to be verified before relaunch") {
+            !monitor.editing && monitor.recovery.remembered && monitor.bindings.active.count == original.count
+        }
         XCTAssertFalse(monitor.editing)
         XCTAssertFalse(monitor.recovery.reviewing)
         XCTAssertTrue(monitor.recovery.remembered)

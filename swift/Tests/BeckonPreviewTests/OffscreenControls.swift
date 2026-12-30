@@ -6,6 +6,13 @@ import XCTest
 protocol OffscreenControls {}
 
 extension OffscreenControls {
+    func waitForControl(_ label: String, _ role: NSAccessibility.Role,
+                        in window: OffscreenWindow<some View>) async throws {
+        try await window.waitUntil(label) {
+            nodes(in: window.host).contains { $0.accessibilityRole?() == role && $0.accessibilityLabel?() == label }
+        }
+    }
+
     func press(_ label: String, _ role: NSAccessibility.Role, in window: OffscreenWindow<some View>) async throws {
         let node = try control(label, role, window.host)
         XCTAssertEqual(node.isAccessibilityEnabled?(), true, label)
@@ -40,6 +47,21 @@ extension OffscreenControls {
 }
 
 extension OffscreenWindow {
+    /// A rendered frame can precede the result of discovery or a saved binding's revalidation.
+    func waitUntil(_ description: String, file: StaticString = #filePath, line: UInt = #line,
+                   _ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !ready() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for \(description)", file: file, line: line)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+        }
+    }
+
     func bitmap() throws -> NSBitmapImageRep {
         host.layoutSubtreeIfNeeded()
         let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))

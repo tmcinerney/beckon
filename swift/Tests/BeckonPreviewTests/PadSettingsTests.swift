@@ -6,7 +6,7 @@ import XCTest
 @testable import CreatorMicroMonitor
 
 @MainActor
-final class PadSettingsTests: XCTestCase {
+final class PadSettingsTests: XCTestCase, OffscreenControls {
     private func reviewedSettings(_ monitor: PadMonitor) throws -> OffscreenWindow<SettingsEditor> {
         monitor.openSettings()
         var draft = SettingsDraft(monitor.preferences, revision: try XCTUnwrap(monitor.settingsRevision))
@@ -183,10 +183,12 @@ final class PadSettingsTests: XCTestCase {
         let toggle = try XCTUnwrap(window.controls(NSSwitch.self).first)
         window.window.recalculateKeyViewLoop()
         XCTAssertTrue(window.window.makeFirstResponder(toggle))
-        window.window.selectNextKeyView(nil)
-        let next = try XCTUnwrap(window.window.firstResponder as? NSView)
-        XCTAssertFalse(next === toggle)
-        XCTAssertTrue(window.host.bounds.contains(next.convert(next.bounds, to: window.host)))
+        if NSApp.isFullKeyboardAccessEnabled {
+            window.window.selectNextKeyView(nil)
+            let next = try XCTUnwrap(window.window.firstResponder as? NSView)
+            XCTAssertFalse(next === toggle)
+            XCTAssertTrue(window.host.bounds.contains(next.convert(next.bounds, to: window.host)))
+        }
         XCTAssertFalse(monitor.mappingConfirmed)
         try await window.keyEquivalent("\u{1b}", keyCode: 53)
         XCTAssertFalse(monitor.editing)
@@ -234,19 +236,26 @@ final class PadSettingsTests: XCTestCase {
         let layer = try XCTUnwrap(fixture.layout[PreviewFixture.first])
         var opened = 0
         let window = OffscreenWindow(LayerDetails(layout: fixture.layout, position: PreviewFixture.first,
-                                                  layer: layer, openAppSwitching: { opened += 1 }),
+                                                  layer: layer, openAppSwitching: { opened += 1 })
+            .environment(\.accessibilityEnabled, true),
                                      size: NSSize(width: 340, height: 310), style: .titled)
         defer { window.close() }
         try await window.settle()
         XCTAssertEqual(opened, 0)
-        window.window.recalculateKeyViewLoop()
-        XCTAssertTrue(window.window.makeFirstResponder(window.host))
-        window.window.selectNextKeyView(nil)
-        let next = try XCTUnwrap(window.window.firstResponder as? NSView)
-        XCTAssertFalse(next === window.host)
-        XCTAssertTrue(window.host.bounds.contains(next.convert(next.bounds, to: window.host)))
-        window.window.selectNextKeyView(nil)
-        XCTAssertTrue(window.window.firstResponder === next)
+        XCTAssertEqual(nodes(in: window.host).filter { $0.accessibilityRole?() == .button }.count, 1)
+        if NSApp.isFullKeyboardAccessEnabled {
+            window.window.recalculateKeyViewLoop()
+            XCTAssertTrue(window.window.makeFirstResponder(window.host))
+            window.window.selectNextKeyView(nil)
+            let next = try XCTUnwrap(window.window.firstResponder as? NSView)
+            XCTAssertFalse(next === window.host)
+            XCTAssertTrue(window.host.bounds.contains(next.convert(next.bounds, to: window.host)))
+            window.window.selectNextKeyView(nil)
+            XCTAssertTrue(window.window.firstResponder === next)
+        }
+        XCTAssertEqual(opened, 0)
+        try await press("Edit app link", .button, in: window)
+        XCTAssertEqual(opened, 1)
         XCTAssertTrue(fixture.feed.selections.isEmpty)
     }
 

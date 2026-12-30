@@ -290,15 +290,22 @@ final class PreviewWindowTests: XCTestCase, OffscreenControls {
         fixture.connect(1)
         let pair = try XCTUnwrap(KeyPair(11, 12))
 
-        func stops(caps: [KeyPair]) async throws -> Int {
+        func checkStops(caps: [KeyPair], expected: Int) async throws {
             let controls = ControlLayoutPresentation(layer: fixture.layout[PreviewFixture.first], caps: caps)
             let keypad = KeypadView(session: fixture.monitor.session, position: PreviewFixture.first,
                                     selection: .constant(.key(12)), controls: controls)
-            let offscreen = OffscreenWindow(keypad, size: .init(width: 400, height: 400), style: .titled)
+            let offscreen = OffscreenWindow(keypad.environment(\.accessibilityEnabled, true),
+                                            size: .init(width: 400, height: 400), style: .titled)
             defer { offscreen.close() }
             try await offscreen.settle()
             let window = offscreen.window
             XCTAssertFalse(window.isVisible)
+            let buttons = nodes(in: offscreen.host).filter { $0.accessibilityRole?() == .button }
+            XCTAssertEqual(buttons.count, expected)
+            let labels: [String] = buttons.compactMap { $0.accessibilityLabel?() }
+            XCTAssertEqual(labels.sorted(), controls.faces.map(\.title).sorted())
+            // AppKit omits buttons from Tab navigation when Keyboard Navigation is off.
+            guard NSApp.isFullKeyboardAccessEnabled else { return }
             window.recalculateKeyViewLoop()
             XCTAssertTrue(window.makeFirstResponder(offscreen.host))
             var responders = Set<ObjectIdentifier>()
@@ -307,13 +314,11 @@ final class PreviewWindowTests: XCTestCase, OffscreenControls {
                 guard let next = window.firstResponder,
                       responders.insert(ObjectIdentifier(next)).inserted else { break }
             }
-            return responders.count
+            XCTAssertEqual(responders.count, expected)
         }
 
-        let merged = try await stops(caps: [pair])
-        let split = try await stops(caps: [])
-        XCTAssertEqual(merged, KeypadGeometry.slots.count - 1)
-        XCTAssertEqual(split, KeypadGeometry.slots.count)
+        try await checkStops(caps: [pair], expected: KeypadGeometry.slots.count - 1)
+        try await checkStops(caps: [], expected: KeypadGeometry.slots.count)
     }
 
     func testMergedFaceHasOneSelectionAndRetainsBothAssignmentsWhenPressed() throws {

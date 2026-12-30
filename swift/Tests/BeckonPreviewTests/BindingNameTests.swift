@@ -23,6 +23,7 @@ final class BindingNameTests: XCTestCase, OffscreenControls {
         defer { sheet.close() }
         try await sheet.settle()
         try await press("Edit binding for key 3", .button, in: sheet)
+        try await waitForControl("Assign Antigravity", .button, in: sheet)
         try sheet.captureFixture("Agent-picker")
         let first = try value("Assign Antigravity", in: sheet.host)
         XCTAssertTrue(first.contains("Already on Key 1"), first)
@@ -34,6 +35,7 @@ final class BindingNameTests: XCTestCase, OffscreenControls {
         try await press("Cancel", .button, in: sheet)
         try await press("Key 1", .button, in: sheet)
         try await press("Edit binding for key 1", .button, in: sheet)
+        try await waitForControl("Assign Antigravity", .button, in: sheet)
         XCTAssertFalse(try value("Assign Antigravity", in: sheet.host).contains("Already on"))
         try await press("Cancel", .button, in: sheet)
         XCTAssertEqual(try fixture.base.store.load().preferences.bindings.count, 2)
