@@ -1,0 +1,48 @@
+#!/bin/bash
+# Stage VoiceInk v2.30 (Beingpax/VoiceInk at baf4556c6d62d70d2f85d4526f39bca26d362c0f)
+# only in check-pad's private test build. No checkout or network access needed
+# when a directory with the four reference source files is already available.
+set -euo pipefail
+[[ $# == 2 && -d "$1" && ! -e "$2" ]] || exit 2
+source_dir="$1"
+project="$2"
+harness="$(cd "$(dirname "$0")" && pwd)"
+cd "$harness/../.."
+mkdir "$project"
+cp -R Package.swift Sources Tests run-swift "$project/"
+mkdir "$project/IntegrationKit"
+cp -R IntegrationKit/Package.swift IntegrationKit/Sources "$project/IntegrationKit/"
+dest="$project/Tests/CreatorMicroMonitorTests/VoiceInkChecks"
+mkdir "$dest"
+cd "$project"
+
+copy_reference() {
+    local name="$1" folder="$2" expected="$3" path
+    path="$source_dir/VoiceInk/Features/Shortcuts/$folder/$name.swift"
+    if [[ ! -f "$path" ]]; then path="$source_dir/$name.swift"; fi
+    if [[ ! -f "$path" || -L "$path" ]]; then
+        echo "Expected $name.swift from VoiceInk v2.30" >&2
+        exit 1
+    fi
+    cp "$path" "$name.swift"
+    if ! echo "$expected  $name.swift" | /usr/bin/shasum -a 256 -c - >/dev/null; then
+        echo "Unexpected $name.swift. Check the source revision before running it." >&2
+        exit 1
+    fi
+}
+copy_reference Shortcut Models 3d5c752af52dd3550f2735db9dabc1d36fbedbae9ec6facfe5ba6752d792f665
+copy_reference ShortcutAction Models 5639184373e9a8c4f87c8b4f463376a10043b013ab4f773cd85b6ef734b5e8b0
+copy_reference ShortcutMonitor Coordination d7c19dc0b3f2cfe9bbcdb36f99d6fe5637a4f479067c431764e04de4b681717a
+copy_reference RecordingShortcutManager Coordination 458029c489562f7875239ee042c5a21954e343a5c9b0c5c2a1a6489ff2a88f5d
+
+# The app manager wires real audio and preferences. Extract its exact Mode
+# declaration and the independent handler only after checking the source.
+{
+    echo 'import AppKit'
+    echo 'import os'
+    echo 'enum RecordingShortcutManager {'
+    sed -n '52,66p' RecordingShortcutManager.swift
+    echo '}'
+    sed -n '339,$p' RecordingShortcutManager.swift
+} > "$dest/RecordingMode.swift"
+cp Shortcut.swift ShortcutAction.swift ShortcutMonitor.swift "$harness"/*.swift "$dest/"

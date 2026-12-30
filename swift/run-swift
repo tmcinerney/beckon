@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Reused from the native prototype: use Xcode's SDK, not Nix's Rust/C SDK.
+# An inherited SDKROOT may point to a C toolchain. Use the selected Xcode SDK.
 unset SDKROOT DEVELOPER_DIR
 export DEVELOPER_DIR="$(/usr/bin/xcode-select -p)"
 export SDKROOT="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"

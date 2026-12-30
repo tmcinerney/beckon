@@ -1,0 +1,54 @@
+#!/bin/bash
+# Validate a notarized package and preview its GitHub release draft.
+set -euo pipefail
+umask 077
+unset DEVELOPER_DIR SDKROOT
+source "$(dirname "$0")/common.sh"
+
+if ! [[ ( $# == 4 || ( $# == 5 && $5 == --create-draft ) ) && $1 =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] ||
+    ! valid_version "$2"; then
+    fail "Usage: $0 <owner/repo> <version> <package-directory> <notes-file> [--create-draft]"
+fi
+repository="$1"
+version="$2"
+package="$(cd "$3" && pwd -P)"
+notes="$4"
+tag="v$version"
+archive="Beckon-$version.zip"
+[[ -s "$notes" ]] || fail "Provide reviewed release notes."
+[[ -f "$package/$archive" && -f "$package/SHA256SUMS" && -f "$package/SOURCE_COMMIT" ]] ||
+    fail "The notarized release ZIP, checksum and source commit are required."
+
+scratch="$(mktemp -d -t beckon-draft)"
+trap '/bin/rm -rf "$scratch"' EXIT
+/bin/cp "$package/$archive" "$package/SHA256SUMS" "$scratch/"
+/bin/cp "$notes" "$scratch/notes.md"
+commit="$(cat "$package/SOURCE_COMMIT")"
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "Invalid source commit."
+checksum="$(cd "$scratch" && /usr/bin/shasum -a 256 "$archive")"
+[[ "$(cat "$scratch/SHA256SUMS")" == "$checksum" ]] || fail "Release ZIP checksum mismatch."
+verify_archive_paths "$scratch/$archive"
+/usr/bin/ditto -x -k "$scratch/$archive" "$scratch/verify"
+app="$scratch/verify/Beckon.app"
+verify_notarization "$app" >&2
+verify_bundle "$app" "$version" >&2
+
+printf 'Repository %s\nRelease Beckon %s (%s)\nSource %s\nAssets %s and SHA256SUMS\n%s\n\n' \
+    "$repository" "$version" "$tag" "$commit" "$archive" "$checksum"
+cat "$scratch/notes.md"
+if [[ ${5:-} != --create-draft ]]; then
+    printf '\nDry run complete.\n'
+    exit 0
+fi
+
+# Use the peeled commit for annotated tags and the ref itself for lightweight tags.
+refs="$(/usr/bin/git ls-remote --exit-code "https://github.com/$repository.git" "refs/tags/$tag" "refs/tags/$tag^{}")" ||
+    fail "The approved tag $tag must already exist in $repository."
+tag_commit="$(/usr/bin/awk -v tag="refs/tags/$tag" '
+    $2 == tag { ref = $1 }
+    $2 == tag "^{}" { peeled = $1 }
+    END { print peeled ? peeled : ref }
+' <<< "$refs")"
+[[ "$tag_commit" == "$commit" ]] || fail "The remote tag does not point at the packaged source commit."
+gh release create "$tag" "$scratch/$archive" "$scratch/SHA256SUMS" \
+    --repo "github.com/$repository" --draft --verify-tag --title "Beckon $version" --notes-file "$scratch/notes.md"

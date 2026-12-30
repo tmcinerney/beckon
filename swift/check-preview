@@ -1,0 +1,107 @@
+#!/bin/bash
+# Local release check. Never launch the app or connect to a keypad.
+set -euo pipefail
+if (( $# )) && [[ $# != 2 || $1 != --sign || -z ${2:-} ]]; then
+    echo "Usage: ./swift/check-preview [--sign <local signing identity>]" >&2
+    exit 2
+fi
+umask 077
+cd "$(dirname "$0")"
+unset SDKROOT DEVELOPER_DIR BECKON_FIXTURE_IMAGES
+mkdir -p .build
+out="$(mktemp -d "$PWD/.build/check-preview.XXXXXX")"
+echo "Checks and logs in $out" >&2
+mkdir "$out/screens"
+strict=(-Xswiftc -warnings-as-errors)
+suites='AppActivationTests|BeckonPreviewTests|BeckonCommandsTests|CreatorMicroMonitorTests|RexFocusTests|OrcaFocusTests|ClaudeFocusTests'
+
+run_check() {
+    local name="$1"
+    shift
+    echo "Checking $name..." >&2
+    if ! "$@" >"$out/$name.log" 2>&1; then
+        tail -n 35 "$out/$name.log" >&2
+        echo "See $out/$name.log" >&2
+        exit 1
+    fi
+    # XCTest can pass after SwiftUI reports an invalid state update or focus binding.
+    if grep -E 'warning: .*([Pp]ublishing changes from within view updates|Accessing FocusState.*outside of the body)' "$out/$name.log" >&2; then
+        echo "SwiftUI runtime warning in $out/$name.log" >&2
+        exit 1
+    fi
+}
+
+run_check concurrency ./run-swift build --product beckon-preview \
+    -Xswiftc -strict-concurrency=complete "${strict[@]}"
+run_check command-client ./run-swift build --product beckonctl \
+    -Xswiftc -strict-concurrency=complete "${strict[@]}"
+run_check tests env BECKON_FIXTURE_IMAGES="$out/screens" ./run-swift test \
+    --enable-code-coverage "${strict[@]}"
+
+# Include the GUI and CLI entry points. Export before subsequent builds
+# replace the instrumented binaries.
+bin="$(./run-swift build --show-bin-path)"
+coverage=("$bin/beckon-preview" -object "$bin/beckonctl" "-instr-profile=$bin/codecov/default.profdata")
+/usr/bin/xcrun llvm-cov export "${coverage[@]}" -summary-only > "$out/summary.json"
+/usr/bin/xcrun llvm-cov export "${coverage[@]}" -format=lcov > "$out/mapped.lcov"
+/usr/bin/xcrun llvm-cov report "${coverage[@]}" > "$out/llvm-summary.txt"
+tail -1 "$out/llvm-summary.txt" >&2
+for image in Command-access Agent-tools Layer-sensor Layer-inspector-compact Layer-app-link-compact Layer-tools-wide Device-app-switching-wide Quick-setup Review ReviewWide ReviewDefault Mic-held Frosted-mic Frosted-mic-held White-compact Pro-frame Agent-presses Agent-status Agent-lighting Agent-receipts Summary Binding-light Wide-shortcut-light Global-shortcut Integrations Preset-review Layer-inspector Device-inspector Input-assignments assign-in-window key-light-in-window verified-edit; do
+    test -s "$out/screens/$image.png" || { echo "Missing test image $image" >&2; exit 1; }
+done
+
+# Tests using AppKit own one application and run serially. Stress the
+# service and providers independently, then check the full UI with TSan.
+run_check parallel ./run-swift test --parallel --num-workers 4 "${strict[@]}" \
+    --filter 'CreatorMicroMonitorTests|RexFocusTests|OrcaFocusTests|ClaudeFocusTests|AppActivationTests'
+run_check threads ./run-swift test --sanitize thread "${strict[@]}" --filter "$suites"
+for name in tests threads; do
+    count="$(grep -c '^Test Case .* passed ' "$out/$name.log" || true)"
+    skipped="$(grep -c '^Test Case .* skipped ' "$out/$name.log" || true)"
+    echo "$name - XCTest $count passed, $skipped skipped" >&2
+    # SwiftPM also prints empty runs for XCTest-only targets.
+    swift_tests="$(awk -F'Test run with ' '/Test run with [0-9]+ tests? .*passed/ {n += $2} END {print n+0}' "$out/$name.log")"
+    for suite in CommandRequestTests LocalCommandTransportTests AgentToolLinksTests AgentCommandTests; do
+        grep -q "Suite .*\b$suite\b.* passed" "$out/$name.log" || { echo "Missing $suite" >&2; exit 1; }
+    done
+    echo "$name - Swift Testing $swift_tests passed" >&2
+    (( count > 0 && swift_tests > 0 )) || exit 1
+done
+
+echo "Packaging the signed preview..." >&2
+bundle="$(./build-preview --distribution "$@" 2>"$out/build.log")" || { tail -n 35 "$out/build.log" >&2; exit 1; }
+plist="$bundle/Contents/Info.plist"
+version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist")"
+archive="$out/Beckon-$version-local.zip"
+/usr/bin/ditto -c -k --keepParent "$bundle" "$archive"
+/usr/bin/ditto -x -k "$archive" "$out/verify"
+restored="$out/verify/Beckon.app"
+/usr/bin/codesign --verify --deep --strict "$restored"
+cmp "$plist" "$restored/Contents/Info.plist"
+cmp "$bundle/Contents/MacOS/BeckonPreview" "$restored/Contents/MacOS/BeckonPreview"
+test -s "$restored/Contents/Resources/Paseo-LICENSE.txt"
+cmp ../LICENSE "$restored/Contents/Resources/LICENSE"
+test -s "$restored/Contents/Resources/Pad.icns"
+cli="$restored/Contents/Helpers/beckonctl"
+cmp "$bundle/Contents/Helpers/beckonctl" "$cli"
+test -x "$cli"
+/usr/bin/codesign --verify --strict "$cli"
+for item in "$restored" "$cli"; do
+    expected=sh.trav.beckon.pad-preview
+    if [[ "$item" == "$cli" ]]; then expected+=.beckonctl; fi
+    /usr/bin/codesign -d "$item" --verbose=2 2>&1 | grep -Fx "Identifier=$expected"
+done >&2
+run_check command-help "$cli" --help
+grep -q 'beckonctl' "$out/command-help.log"
+run_check agent-tools "$cli" tools status
+[[ "$(/usr/bin/plutil -extract outcome raw "$out/agent-tools.log")" == status ]]
+# Invalid input must be rejected locally before the client opens a socket.
+command_rc=0
+"$cli" bind --layer 1 --key 0 --here --dry-run > "$out/invalid.stdout" 2> "$out/invalid.json" || command_rc=$?
+[[ $command_rc == 2 && ! -s "$out/invalid.stdout" ]]
+[[ "$(/usr/bin/plutil -extract outcome raw "$out/invalid.json")" == error ]]
+for file in SKILL.md agents/openai.yaml; do
+    cmp "skills/beckon-swift/$file" "$restored/Contents/Resources/skills/beckon-swift/$file"
+done
+(cd "$out" && /usr/bin/shasum -a 256 "${archive##*/}" > SHA256SUMS)
+printf '%s\n' "$archive"

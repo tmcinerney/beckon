@@ -1,0 +1,155 @@
+#!/bin/bash
+# Build or finalize a local release package. Notarization can run on another Mac.
+set -euo pipefail
+umask 077
+unset DEVELOPER_DIR SDKROOT
+release_dir="$(cd "$(dirname "$0")" && pwd -P)"
+swift_dir="$(cd "$release_dir/../.." && pwd -P)"
+source "$release_dir/common.sh"
+
+usage() {
+    fail "Usage: $0 --check
+       $0 --prepare <version> <Developer ID Application identity>
+       $0 --finish <prepared directory> <Apple notary log>
+       $0 --notarize <version> <Developer ID Application identity> <notarytool Keychain profile>"
+}
+
+checkout_commit() {
+    local commit status
+    commit="$(git -C "$swift_dir" rev-parse --verify HEAD)" || fail "The source checkout is unavailable."
+    status="$(git -C "$swift_dir" status --porcelain)" || fail "Could not check the source checkout."
+    [[ -z $status ]] || fail "Use a clean checkout of the reviewed source commit."
+    printf '%s\n' "$commit"
+}
+
+require_source_commit() {
+    [[ "$(checkout_commit)" == "$1" ]] || fail "The checkout must match the source commit recorded for the signed ZIP."
+}
+
+new_workdir() {
+    local dir
+    mkdir -p "$swift_dir/.build" || fail "Could not create the package build directory."
+    dir="$(mktemp -d "$swift_dir/.build/release.XXXXXX")" || fail "Could not create a package work directory."
+    echo "Package work and logs in $dir" >&2
+    printf '%s\n' "$dir"
+}
+
+restore_archive() {
+    verify_archive_paths "$1"
+    /usr/bin/ditto -x -k "$1" "$2"
+}
+
+write_checksum() {
+    (cd "$1" && /usr/bin/shasum -a 256 "$2" > SHA256SUMS)
+}
+
+prepare() {
+    local version="$1" requested_identity="$2" commit identity bundle
+    commit="$(checkout_commit)"
+    # Match the provided certificate name or SHA-1 fingerprint, then sign by fingerprint.
+    identity="$(/usr/bin/security find-identity -v -p codesigning | /usr/bin/awk -v identity="$requested_identity" '
+        /"Developer ID Application: / {
+            name = $0
+            sub(/^[^"]*"/, "", name)
+            sub(/".*$/, "", name)
+            if ($2 == identity || name == identity) print $2
+        }')"
+    [[ $identity =~ ^[0-9A-F]{40}$ ]] || fail "Select one valid local Developer ID Application identity."
+    [[ "$(/usr/bin/uname -m)" == arm64 ]] || fail "Build the distribution package on an Apple Silicon Mac."
+    bundle="$("$swift_dir/build-preview" --distribution)"
+    verify_bundle "$bundle" "$version"
+    require_source_commit "$commit"
+
+    local sign=(--force --sign "$identity" --timestamp --options runtime)
+    /usr/bin/codesign "${sign[@]}" --identifier "$helper_id" "$bundle/Contents/Helpers/beckonctl"
+    /usr/bin/codesign "${sign[@]}" "$bundle"
+    prepared_dir="$(new_workdir)"
+    signed_zip="$prepared_dir/notary-submission.zip"
+    archive_bundle "$bundle" "$signed_zip"
+    restore_archive "$signed_zip" "$prepared_dir/signed"
+    verify_developer_id "$prepared_dir/signed/Beckon.app"
+    verify_bundle "$prepared_dir/signed/Beckon.app" "$version"
+    require_source_commit "$commit"
+    printf '%s\n' "$commit" > "$prepared_dir/SOURCE_COMMIT"
+    printf '%s\n' "$version" > "$prepared_dir/VERSION"
+    sha256_value "$signed_zip" > "$prepared_dir/SUBMISSION_SHA256"
+}
+
+finish() {
+    local prepared="$1" log="$2" commit version digest out submission app archive before after
+    [[ -f "$prepared/notary-submission.zip" && -f "$prepared/SUBMISSION_SHA256" &&
+        -f "$prepared/SOURCE_COMMIT" && -f "$prepared/VERSION" ]] || fail "Provide the original prepared directory."
+    [[ -f "$log" ]] || fail "Provide the accepted Apple notary log from the submitting Mac."
+    commit="$(cat "$prepared/SOURCE_COMMIT")"
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "Invalid source commit in the prepared directory."
+    require_source_commit "$commit"
+    version="$(cat "$prepared/VERSION")"
+    valid_version "$version" || fail "Invalid version in the prepared directory."
+    digest="$(cat "$prepared/SUBMISSION_SHA256")"
+    out="$(new_workdir)"
+    submission="$out/notary-submission.zip"
+    /bin/cat < "$prepared/notary-submission.zip" > "$submission"
+    verify_sha256 "$submission" "$digest"
+    /bin/cat < "$log" > "$out/notary-log.json"
+    verify_notary_log "$out/notary-log.json" "$digest"
+    restore_archive "$submission" "$out/staple"
+    app="$out/staple/Beckon.app"
+    verify_developer_id "$app" >&2
+    verify_bundle "$app" "$version" >&2
+    before="$(/usr/bin/shasum -a 256 "$app/Contents/MacOS/BeckonPreview" "$app/Contents/Helpers/beckonctl")"
+
+    # Stapler verifies Apple's ticket for the original signed code, independently of the log.
+    /usr/bin/xcrun stapler staple "$app" >&2
+    after="$(/usr/bin/shasum -a 256 "$app/Contents/MacOS/BeckonPreview" "$app/Contents/Helpers/beckonctl")"
+    [[ $before == "$after" ]] || fail "Stapling changed the signed executables."
+    archive="Beckon-$version.zip"
+    archive_bundle "$app" "$out/verify.zip"
+    restore_archive "$out/verify.zip" "$out/verify"
+    verify_notarization "$out/verify/Beckon.app" >&2
+    verify_bundle "$out/verify/Beckon.app" "$version" >&2
+    require_source_commit "$commit"
+    printf '%s\n' "$commit" > "$out/SOURCE_COMMIT"
+    /bin/mv "$out/verify.zip" "$out/$archive"
+    write_checksum "$out" "$archive"
+    printf '%s\n' "$out/$archive"
+}
+
+check() {
+    local bundle version out archive
+    [[ "$(/usr/bin/uname -m)" == arm64 ]] || fail "Build the distribution package on an Apple Silicon Mac."
+    bundle="$("$swift_dir/build-preview" --distribution)"
+    version="$(plist_value CFBundleShortVersionString "$bundle/Contents/Info.plist")"
+    valid_version "$version" || fail "Invalid bundle version."
+    out="$(new_workdir)"
+    archive="Beckon-$version-local.zip"
+    archive_bundle "$bundle" "$out/verify.zip"
+    restore_archive "$out/verify.zip" "$out/verify"
+    verify_bundle "$out/verify/Beckon.app" "$version" >&2
+    /bin/mv "$out/verify.zip" "$out/$archive"
+    write_checksum "$out" "$archive"
+    printf '%s\n' "$out/$archive"
+}
+
+case "${1:-}" in
+    --check)
+        [[ $# == 1 ]] || usage
+        check
+        ;;
+    --prepare)
+        [[ $# == 3 && -n $3 ]] && valid_version "$2" || usage
+        prepare "$2" "$3" >&2
+        printf '%s\n' "$signed_zip"
+        ;;
+    --finish)
+        [[ $# == 3 ]] || usage
+        finish "$2" "$3"
+        ;;
+    --notarize)
+        [[ $# == 4 && -n $3 && -n $4 ]] && valid_version "$2" || usage
+        prepare "$2" "$3" >&2
+        digest="$(cat "$prepared_dir/SUBMISSION_SHA256")"
+        log="$("$release_dir/notary" --submit "$signed_zip" "$digest" "$4")"
+        finish "$prepared_dir" "$log"
+        ;;
+    *) usage ;;
+esac

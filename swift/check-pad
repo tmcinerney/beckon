@@ -1,0 +1,90 @@
+#!/bin/bash
+# Exercise the Swift service with a simulated device and local recorders.
+set -euo pipefail
+umask 077
+unset CDPATH BECKON_TEST_INPUT_CACHE BECKON_TEST_REX_DISCOVERY BECKON_TEST_ORCA_DISCOVERY BECKON_FIXTURE_IMAGES
+
+layout='built-in layout'
+voice=''
+usage() {
+    echo "Usage: ./swift/check-pad [--input-cache path/to/input/devices] [--voiceink path/to/VoiceInk]" >&2
+    echo "See swift/DEVICE-CHECKS.md for the recorded layout, VoiceInk revision and optional BECKON_TEST_LUA." >&2
+    exit "${1:-2}"
+}
+if [[ $# == 1 && ( "$1" == --help || "$1" == -h ) ]]; then usage 0; fi
+while (( $# )); do
+    [[ $# -ge 2 && -d "$2" ]] || usage
+    path="$(cd -- "$2" && pwd -P)"
+    case "$1" in
+        --input-cache)
+            [[ -z "${BECKON_TEST_INPUT_CACHE:-}" ]] || usage
+            export BECKON_TEST_INPUT_CACHE="$path"
+            layout='saved reference layout and built-in fixtures'
+            ;;
+        --voiceink)
+            [[ -z "$voice" ]] || usage
+            voice="$path"
+            ;;
+        *) usage ;;
+    esac
+    shift 2
+done
+
+cd "$(dirname "$0")"
+mkdir -p .build
+out="$(mktemp -d "$PWD/.build/check-pad.XXXXXX")"
+log="$out/tests.log"
+echo "Checking simulated USB and Bluetooth with $layout."
+echo "Log at $log"
+
+# Pin the suites so a typo, a renamed class or an empty filter cannot pass.
+device=(PadFirmwareTests SimulatedPadTests PadContactTests PadAgentEntryTests PadReplayTests PadLoopTests PadFaultTests)
+contracts=(HIDTimestampTests ProtocolRegressionTests DeviceWriteGuardTests JoinedSwitchTests
+           KeyLightingTests KeyFeedbackTests LayerSwitchTests LayerGlowTests LayerAppFocusTests BindingGestureTests
+           DictationReportTests HeldShortcutActionsTests LegacyShortcutTests ReportBindingTests HeldAdmissionTests LocalApprovalTests)
+runner=./run-swift
+if [[ -n "$voice" ]]; then
+    echo "Including the VoiceInk 2.30 shortcut monitor and mode handler."
+    project="$out/project"
+    trap 'rm -rf -- "$project"' EXIT
+    /bin/bash Tools/VoiceInkChecks/stage "$voice" "$project"
+    runner="$project/run-swift"
+    contracts+=(VoiceInkReceiverTests)
+fi
+suites=("${device[@]}" "${contracts[@]}")
+names="$(IFS='|'; echo "${suites[*]}")"
+filter="^(CreatorMicroMonitorTests|AppActivationTests)[.]($names)/"
+if [[ -n "${BECKON_TEST_LUA:-}" ]]; then
+    if [[ "$BECKON_TEST_LUA" != /* || ! -f "$BECKON_TEST_LUA" || ! -x "$BECKON_TEST_LUA" ]]; then
+        echo "Set BECKON_TEST_LUA to the absolute path of a standalone Lua interpreter." >&2
+        exit 2
+    fi
+    echo "Checking the Rex focus and activity scripts in standalone Lua."
+    # The same classes have optional tests which require the real Rex app.
+    filter+='|^RexFocusTests[.](RexActivityTests|RexScriptTests)/test(Activity|Focus)ScriptWithRecordingLuaBoundary$'
+    contracts+=(RexActivityTests RexScriptTests)
+fi
+if ! "$runner" test -Xswiftc -warnings-as-errors --filter "$filter" >"$log" 2>&1; then
+    grep -E -m 12 'error:|^Test Case .* failed ' "$log" >&2 || tail -n 20 "$log" >&2
+    exit 1
+fi
+if grep -q '^Test Case .* skipped ' "$log"; then
+    echo "A required pad check was skipped." >&2
+    exit 1
+fi
+count_checks() {
+    local total=0 suite count
+    for suite in "$@"; do
+        count="$(grep -Ec "^Test Case .*[.]$suite .* passed " "$log" || true)"
+        if (( ! count )); then
+            echo "Missing results for $suite" >&2
+            return 1
+        fi
+        total=$((total + count))
+    done
+    echo "$total"
+}
+simulated="$(count_checks "${device[@]}")"
+other="$(count_checks "${contracts[@]}")"
+total=$((simulated + other))
+echo "Passed $total checks including $simulated simulator tests. No physical pad or apps were controlled."

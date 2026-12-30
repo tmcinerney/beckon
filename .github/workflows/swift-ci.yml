@@ -1,0 +1,28 @@
+name: Swift macOS
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Branch pushes already cover pull requests made inside this repository.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Exercise Swift app and CLI
+        run: ./swift/check-preview
+      - name: Check the core build and an external integration
+        run: ./swift/check-integrations
+      - name: Check distribution package locally
+        run: ./swift/Tools/Release/package --check
