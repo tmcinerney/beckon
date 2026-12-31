@@ -1,0 +1,3 @@
+# The GitHub-hosted Xcode label predates its inclusion in actionlint's label list.
+self-hosted-runner:
+  labels: [xcode-27]
