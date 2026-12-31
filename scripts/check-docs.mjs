@@ -21,6 +21,9 @@ for (const file of guides) {
   for (const [, url] of prose.matchAll(/\]\((<[^>]+>|[^\s)]+)\)/g)) {
     links.push([file, url.replace(/^<|>$/g, '')]);
   }
+  for (const [, url] of prose.matchAll(/<(?:img|source)\s[^>]*?\bsrc(?:set)?="([^"]+)"/g)) {
+    links.push([file, url]);
+  }
   const ids = [...prose.matchAll(/^#{1,6}\s+(.+)$/gm)].map(([, title]) =>
     title.toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').trim().replaceAll(' ', '-'));
   headingIDs.set(file, new Set(ids));
@@ -48,7 +51,7 @@ function check(file, url) {
 for (const [file, url] of links) check(file, url);
 
 const page = read('site/index.html');
-for (const [, url] of page.matchAll(/(?:href|src)="([^"]+)"/g)) {
+for (const [, url] of page.matchAll(/(?:href|src|srcset|data-dark)="([^"]+)"/g)) {
   if (!url.startsWith('#')) check('site/index.html', url); // Browser tests exercise in-page navigation.
 }
 const example = page.match(/>(beckonctl bind [^<]+)</)?.[1];

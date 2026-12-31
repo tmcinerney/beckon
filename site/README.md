@@ -22,25 +22,30 @@ npm run preview
 
 Open [the local preview](http://127.0.0.1:4173/beckon/). Stop the server
 before rerunning the tests. Playwright starts its own server on that port.
-The tests cover phone and desktop widths, keyboard navigation, the
-screenshot viewer, accessibility, copy fallback and a no-JavaScript visit.
+The tests cover phone and desktop widths, keyboard navigation, accessibility,
+copy fallback and a no-JavaScript visit. They check both appearances, including
+switching while the screenshot viewer is open.
 
 ## Update the images
 
-Use only the synthetic screenshots from the `screens/` folder printed by
-`./swift/check-preview`. Inspect them before committing. Convert each
-with `cwebp -q 93 -m 6 -sharp_yuv -metadata none input.png -o output.webp`.
+The browser chooses a light or dark screenshot to match its colour preference.
+The white and black pads are two examples. The actual app follows macOS for
+window colours and keeps the user's chosen shell and keycaps in both modes.
 
-| App fixture | File under `site/assets/` |
-| --- | --- |
-| `View-other-layer.png` | `view-other-layer.webp` |
-| `Agent-status.png` | `agent-status.webp` |
-| `Frosted-mic-held.png` | `frosted-mic-held.webp` |
-| `key-light-in-window.png` | `key-light-in-window.webp` |
+To regenerate both sets on a Mac, install Xcode and `cwebp`, then run these
+commands from this directory after installing the preview dependencies above.
 
-The opening screenshot shows an example editing layer. Run `node cover.mjs`
-from this directory to render the README and social card using that same
-screenshot, then build again. Check both phone and desktop widths.
+```sh
+npm run screenshots
+npm run build
+npm test
+```
+
+[The capture script](screenshots.mjs) runs four offscreen Swift UI tests in
+each appearance. It writes only synthetic examples to `assets/`. Check both
+sets for readability and personal data before committing them. [The cover
+script](cover.mjs) renders both README covers from the first example. The
+static sharing card uses the light cover. Only that cover ships to Pages.
 
 ## Publish
 

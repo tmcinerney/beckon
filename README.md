@@ -5,7 +5,10 @@ Tap the pad’s layer sensor to reach your photo editing shortcuts and Beckon
 brings your open photo editor forward. If you cycle through several layers,
 only the last one gets focus.
 
-![Beckon showing an example Editing layer while the physical pad stays on Home](site/assets/cover.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/assets/cover-dark.jpg">
+  <img src="site/assets/cover.jpg" alt="Beckon showing an example Editing layer while the physical pad stays on Home">
+</picture>
 
 ## Do I need Beckon or Input?
 

@@ -39,8 +39,7 @@ final class SettingsPresentationTests: XCTestCase, OffscreenControls {
         let fixture = try await DailySetupFixture()
         defer { fixture.remove() }
         let monitor = fixture.monitor
-        let window = OffscreenWindow(PreviewWindow(monitor: monitor, selection: .key(3))
-            .environment(\.accessibilityEnabled, true), size: .init(width: 778, height: 590), style: .titled)
+        let window = exampleWindow(monitor, selection: .key(3), size: .init(width: 778, height: 590), style: .titled)
         defer { window.close() }
         window.window.setFrameOrigin(.init(x: -12000, y: -12000))
         window.window.alphaValue = 0

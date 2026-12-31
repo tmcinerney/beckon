@@ -75,9 +75,8 @@ final class PadAppearanceTests: XCTestCase, OffscreenControls {
         let revision = monitor.settingsRevision
         let visibility = PreviewVisibility()
         visibility.visible = true
-        let screen = OffscreenWindow(PreviewWindow(monitor: monitor, selection: .key(12), visibility: visibility,
-                                                   appearanceDefaults: defaults)
-            .environment(\.accessibilityEnabled, true), size: .init(width: 982, height: 728))
+        let screen = exampleWindow(monitor, selection: .key(12), visibility: visibility, defaults: defaults,
+                                   size: .init(width: 982, height: 728))
         defer { screen.close() }
         try await screen.settle()
         try await press("Frosted keycap", .button, in: screen)
@@ -136,8 +135,16 @@ final class PadAppearanceTests: XCTestCase, OffscreenControls {
         XCTAssertTrue(AppearancePreferences(defaults: defaults).value.frostedFrame)
         try await window.pick("White")
         XCTAssertEqual(AppearancePreferences(defaults: defaults).value.defaultFinish, .white)
-        window.window.appearance = NSAppearance(named: .aqua)
-        try await window.settle()
+        // Exercise the same window across an appearance change without
+        // changing the test runner's system preferences or the chosen shell.
+        for mode in [NSAppearance.Name.aqua, .darkAqua, .aqua] {
+            window.window.appearance = try XCTUnwrap(NSAppearance(named: mode))
+            try await window.settle()
+            let image = try window.bitmap()
+            let background = try XCTUnwrap(image.colorAt(x: 8, y: 8)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(background.brightnessComponent > 0.5, mode == .aqua)
+            XCTAssertEqual(AppearancePreferences(defaults: defaults).value.shell, .white)
+        }
         try window.captureFixture("Pro-frame")
         try await window.pick("Black")
         try await press("Key 7", .button, in: window)

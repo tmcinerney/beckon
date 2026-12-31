@@ -197,8 +197,7 @@ final class LayerStatusPresentationTests: XCTestCase, OffscreenControls {
     }
 
     private func makeWindow(_ monitor: PadMonitor) -> OffscreenWindow<some View> {
-        OffscreenWindow(PreviewWindow(monitor: monitor).environment(\.accessibilityEnabled, true),
-                        size: .init(width: 778, height: 576), style: .titled)
+        exampleWindow(monitor, size: .init(width: 778, height: 576), style: .titled)
     }
 
     private func nodes(in view: NSView, role: NSAccessibility.Role) -> [AnyObject] {

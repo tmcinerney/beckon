@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Beckon is a Mac menu bar app for Creator Micro 2. Bring an app forward from a layer, hold a shortcut or select a terminal session. See when you need Work Louder Input.">
   <title>Beckon · Creator Micro 2 for macOS</title>
@@ -41,21 +42,28 @@
       </div>
       <figure id="screen" aria-label="Example layouts in Beckon">
         <a id="zoom" href="assets/view-other-layer.webp" aria-label="Enlarge the app screenshot">
-          <img id="shot" src="assets/view-other-layer.webp" width="1556" height="1152" fetchpriority="high"
-               alt="Beckon shows the Editing layer. The On pad marker is still on Home.">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="assets/view-other-layer-dark.webp">
+            <img id="shot" src="assets/view-other-layer.webp" width="1556" height="1152" fetchpriority="high"
+                 alt="Beckon shows the Editing layer. The On pad marker is still on Home.">
+          </picture>
         </a>
         <figcaption>
           <div class="steps" role="group" aria-label="Example screenshots">
-            <a href="assets/view-other-layer.webp" data-alt="Beckon shows the Editing layer. The On pad marker is still on Home.">
+            <a href="assets/view-other-layer.webp" data-dark="assets/view-other-layer-dark.webp"
+               data-alt="Beckon shows the Editing layer. The On pad marker is still on Home.">
               <strong>Layers</strong><span>In this example you’re viewing Editing in Beckon. The On pad marker shows the physical pad is still on Home.</span>
             </a>
-            <a href="assets/frosted-mic-held.webp" data-alt="A wide key lights up red while the shortcut is held.">
+            <a href="assets/frosted-mic-held.webp" data-dark="assets/frosted-mic-held-dark.webp"
+               data-alt="A wide key lights up red while the shortcut is held.">
               <strong>Shortcuts</strong><span>Hold a shortcut for as long as you press the key. Here, a wide key sends a dictation shortcut and both halves light up red.</span>
             </a>
-            <a href="assets/key-light-in-window.webp" data-alt="The inspector sets a solid teal light for key 3 on press.">
+            <a href="assets/key-light-in-window.webp" data-dark="assets/key-light-in-window-dark.webp"
+               data-alt="The inspector sets a solid teal light for key 3 on press.">
               <strong>Lights</strong><span>Key 3 lights up teal on press. You can turn key feedback on or off separately for Bluetooth and USB.</span>
             </a>
-            <a href="assets/agent-status.webp" data-alt="Two example terminal sessions on keys 1 and 2. Key 1 has the Focused marker.">
+            <a href="assets/agent-status.webp" data-dark="assets/agent-status-dark.webp"
+               data-alt="Two example terminal sessions on keys 1 and 2. Key 1 has the Focused marker.">
               <strong>Sessions</strong><span>Two keys point to different terminal sessions in the same app. Key 1 is focused. This example uses the optional Rex integration.</span>
             </a>
           </div>

@@ -22,8 +22,7 @@ final class KeyIndicatorPresentationTests: XCTestCase, OffscreenControls {
             XCTAssertTrue(enabled)
             let visible = PreviewVisibility()
             visible.visible = true
-            let screen = OffscreenWindow(PreviewWindow(monitor: monitor, selection: .key(1), visibility: visible)
-                .environment(\.accessibilityEnabled, true), size: .init(width: 916, height: 642))
+            let screen = exampleWindow(monitor, visibility: visible, size: .init(width: 916, height: 642))
             defer { screen.close() }
             try await screen.settle()
             // The first Bluetooth report can still be settling when the

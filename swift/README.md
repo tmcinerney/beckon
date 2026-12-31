@@ -81,6 +81,9 @@ suggestions for empty agent slots. Existing assignments stay in place.
 
 ### Match your Micro
 
+Beckon’s windows follow the Light or Dark appearance you set in macOS.
+The pad preview keeps the shell and keycaps you chose when the system switches.
+
 In **Device → Appearance** choose a black or white shell. **Mixed** starts
 with frosted caps on keys 1–6 and black caps elsewhere. Choose another
 default to change all caps without a custom finish.
