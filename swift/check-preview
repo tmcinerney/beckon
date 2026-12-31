@@ -63,6 +63,11 @@ for name in tests threads; do
     count="$(grep -c '^Test Case .* passed ' "$out/$name.log" || true)"
     skipped="$(grep -c '^Test Case .* skipped ' "$out/$name.log" || true)"
     echo "$name - XCTest $count passed, $skipped skipped" >&2
+    if [[ -n ${BECKON_TEST_LUA:-} ]]; then
+        for contract in testActivityScriptWithRecordingLuaBoundary testFocusScriptWithRecordingLuaBoundary testTwoViewersAndRefusedFocusWithStandaloneLua; do
+            grep -Fq " $contract]' passed" "$out/$name.log" || { echo "Missing Lua check $contract" >&2; exit 1; }
+        done
+    fi
     # SwiftPM also prints empty runs for XCTest-only targets.
     swift_tests="$(awk -F'Test run with ' '/Test run with [0-9]+ tests? .*passed/ {n += $2} END {print n+0}' "$out/$name.log")"
     for suite in CommandRequestTests LocalCommandTransportTests AgentToolLinksTests AgentCommandTests; do
@@ -70,6 +75,18 @@ for name in tests threads; do
     done
     echo "$name - Swift Testing $swift_tests passed" >&2
     (( count > 0 && swift_tests > 0 )) || exit 1
+    if [[ $name == tests && -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+        covered="$(/usr/bin/plutil -extract data.0.totals.lines.covered raw "$out/summary.json")"
+        total="$(/usr/bin/plutil -extract data.0.totals.lines.count raw "$out/summary.json")"
+        (( total > 0 && covered <= total )) || exit 1
+        {
+            printf '### Swift app and CLI\n\n'
+            printf '%d tests passed, %d skipped. ' "$((count + swift_tests))" "$skipped"
+            /usr/bin/awk -v hit="$covered" -v total="$total" \
+                'BEGIN { printf "Line coverage **%.2f%%** (%d of %d).\n\n", 100 * hit / total, hit, total }'
+            printf 'The same suites ran under Thread Sanitizer. Counts exclude repeat runs.\n'
+        } >> "$GITHUB_STEP_SUMMARY"
+    fi
 done
 
 echo "Packaging the signed preview..." >&2

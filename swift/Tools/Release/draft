@@ -21,20 +21,14 @@ archive="Beckon-$version.zip"
 
 scratch="$(mktemp -d -t beckon-draft)"
 trap '/bin/rm -rf "$scratch"' EXIT
-/bin/cp "$package/$archive" "$package/SHA256SUMS" "$scratch/"
 /bin/cp "$notes" "$scratch/notes.md"
 commit="$(cat "$package/SOURCE_COMMIT")"
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "Invalid source commit."
-checksum="$(cd "$scratch" && /usr/bin/shasum -a 256 "$archive")"
-[[ "$(cat "$scratch/SHA256SUMS")" == "$checksum" ]] || fail "Release ZIP checksum mismatch."
-verify_archive_paths "$scratch/$archive"
-/usr/bin/ditto -x -k "$scratch/$archive" "$scratch/verify"
-app="$scratch/verify/Beckon.app"
-verify_notarization "$app" >&2
-verify_bundle "$app" "$version" >&2
+verify_release_files "$package" "$version" "$scratch"
+verify_local_helper "$scratch/verify/Beckon.app"
 
-printf 'Repository %s\nRelease Beckon %s (%s)\nSource %s\nAssets %s and SHA256SUMS\n%s\n\n' \
-    "$repository" "$version" "$tag" "$commit" "$archive" "$checksum"
+printf 'Repository %s\nRelease Beckon %s (%s)\nSource %s\nAssets %s and SHA256SUMS\n\n' \
+    "$repository" "$version" "$tag" "$commit" "$archive"
 cat "$scratch/notes.md"
 if [[ ${5:-} != --create-draft ]]; then
     printf '\nDry run complete.\n'

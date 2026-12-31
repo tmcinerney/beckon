@@ -1,4 +1,4 @@
-# Shared verification for local packaging and GitHub draft preparation.
+# Shared verification for local packaging, draft preparation and release downloads.
 app_id=sh.trav.beckon.pad-preview
 helper_id="$app_id.beckonctl"
 developer_id_requirement='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
@@ -60,7 +60,7 @@ verify_archive_paths() {
         fail "Could not verify absence of local paths in the ZIP contents."
 }
 
-verify_bundle() {
+verify_bundle_files() {
     local app="$1" version="$2" contents="$1/Contents"
     local plist="$contents/Info.plist"
     local executable="$contents/MacOS/BeckonPreview" helper="$contents/Helpers/beckonctl"
@@ -86,7 +86,16 @@ verify_bundle() {
     for file in LICENSE Paseo-LICENSE.txt Pad.icns skills/beckon-swift/SKILL.md skills/beckon-swift/agents/openai.yaml; do
         [[ -s "$contents/Resources/$file" ]] || fail "Missing bundled resource $file."
     done
-    "$helper" --help | /usr/bin/awk '/beckonctl/ { found = 1 } END { exit !found }' ||
+}
+
+# Only local builds run the helper. Download checks never run the app or CLI.
+verify_bundle() {
+    verify_bundle_files "$1" "$2"
+    verify_local_helper "$1"
+}
+
+verify_local_helper() {
+    "$1/Contents/Helpers/beckonctl" --help | /usr/bin/awk '/beckonctl/ { found = 1 } END { exit !found }' ||
         fail "Bundled beckonctl help failed."
 }
 
@@ -105,4 +114,26 @@ verify_notarization() {
     verify_developer_id "$1"
     /usr/bin/xcrun stapler validate "$1"
     /usr/bin/syspolicy_check distribution "$1"
+}
+
+# Work from private copies so the verified bytes are the same ones used by the draft.
+verify_release_files() {
+    local source="$1" version="$2" scratch="$3"
+    local name="Beckon-$version.zip" checksum archive
+    valid_version "$version" || fail "Expected a numeric release version."
+    archive="$scratch/$name"
+    /bin/cp "$source/$name" "$source/SHA256SUMS" "$scratch/"
+    checksum="$(cd "$scratch" && /usr/bin/shasum -a 256 "$name")"
+    printf '%s\n' "$checksum" | /usr/bin/cmp -s - "$scratch/SHA256SUMS" || fail "Release ZIP checksum mismatch."
+    # Expect only the app and its ditto metadata, with no links or parent directories.
+    /usr/bin/zipinfo -1 "$archive" | LC_ALL=C /usr/bin/awk '
+        !/^(Beckon[.]app\/|__MACOSX\/(Beckon[.]app\/|$))/ || /(^|\/)\.\.?($|\/)|\\/ || seen[$0]++ { bad = 1 }
+        END { exit bad || !NR }' || fail "Unexpected release ZIP entry."
+    /usr/bin/zipinfo -l "$archive" | LC_ALL=C /usr/bin/awk '/^l/ { bad = 1 } END { exit bad }' ||
+        fail "Unexpected link in release ZIP."
+    verify_archive_paths "$archive"
+    /usr/bin/ditto -x -k "$archive" "$scratch/verify"
+    verify_notarization "$scratch/verify/Beckon.app" >&2
+    verify_bundle_files "$scratch/verify/Beckon.app" "$version" >&2
+    printf '%s\n' "$checksum"
 }

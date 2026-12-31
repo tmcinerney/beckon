@@ -1,0 +1,30 @@
+name: Verify published release
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    name: Check signed Mac download
+    if: github.event.release.prerelease == false
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch both public assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --dir "$RUNNER_TEMP/download" --pattern "Beckon-${TAG#v}.zip" --pattern SHA256SUMS
+      - name: Check the checksum, contents, signatures and notarization
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: ./swift/Tools/Release/verify "${TAG#v}" "$RUNNER_TEMP/download"
