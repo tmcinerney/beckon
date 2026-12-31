@@ -20,6 +20,10 @@ Remote connection and individual request timeouts are two seconds. The remote CL
 
 ## What a key remembers
 
+A remote key belongs to the Mac that owns the pad. Exported preferences
+contain machine-specific references. [Back them up privately](README.md#local-settings-and-rollback)
+and verify the target and viewer on the destination Mac before using them.
+
 The computer’s saved record ID selects the provider. The key pins the remote server, session, window, block, program and viewer client ID. No address, credentials, display name or terminal text is stored in the binding. Local Rex assignments and terminal-based binding keep their existing meanings.
 
 Rex gives a Mac a separate client ID on each server. The remote PID can belong to SSH. Beckon verifies the local process and Unix peer, then offers sessions already attached to one connected macOS Rex viewer with the same label and version. Labels are self-reported. Rex does not prove that the two clients belong to one Mac. **Only approve a viewer you recognize.** The picker shows the ID suffix and the full ID in help. Duplicate labels or a changed viewer block the switch. If Rex assigns a new ID, refresh, choose the new viewer and review the binding again.

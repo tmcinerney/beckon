@@ -15,7 +15,12 @@ A missing suite, skipped test or failed assertion fails the command.
 Run it during development. The standard simulator tests also run under
 [`./swift/check-preview`](README.md#implementation-and-checks), which adds
 the full package tests, offscreen UI checks, coverage, concurrent runs,
-Thread Sanitizer and local archive verification.
+Thread Sanitizer and local archive verification. The GitHub job counts
+XCTest and Swift Testing once and reports line coverage. A repeat
+under Thread Sanitizer exercises the same code again. The five opt-in
+Rex and Orca tests need live applications or a saved remote computer.
+The [physical checklist](#when-to-check-the-actual-pad) covers visible
+lights, foreground focus and input delivery.
 
 To check command access in isolation, run
 `./swift/run-swift test --filter 'BeckonCommandsTests|AgentCommandTests'`.

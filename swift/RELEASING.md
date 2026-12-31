@@ -13,14 +13,26 @@ Use an Apple Silicon Mac with Xcode 27 selected. Run from the repository root.
 ```sh
 ./swift/check-preview
 ./swift/check-integrations
-./swift/Tools/Release/package --check
+archive="$(./swift/Tools/Release/package --check)"
+./scripts/check-download "$archive"
 ```
 
-The read-only GitHub Actions workflow runs the same checks. The local
-`-local.zip` is ad hoc signed and intended for these checks. The package
+The **Swift app and CLI** job runs these checks on pull requests, in the
+merge queue and on pushes to `main` and `v*` tags. It builds a
+checksum-verified [Lua interpreter](https://www.lua.org/ftp/) for the Rex
+fixtures. For a tagged build it also checks the tag against the app
+version. **Docs and site** validates links, workflows and the
+[website](../site/README.md). CodeQL scans JavaScript and Actions workflows.
+Dependency review checks pull requests for new high and critical
+vulnerabilities, including development dependencies. The Swift job
+needs no signing secrets or device permissions.
+
+The `-local.zip` is ad hoc signed and intended for these checks. The package
 script verifies both binaries' architecture, deployment target, local-path
 scrubbing and signatures, then extracts the ZIP and repeats those checks.
 The local check requires neither an Apple account nor a connected pad.
+The download tests confirm that an ad hoc build, a stale checksum, an
+extra file and a symlink cannot pass as a release.
 
 ## Sign and notarize
 
@@ -112,13 +124,35 @@ notes locally.
 ```
 
 After approval to create and push the release tag, push the exact
-`v$version` ref for the verified source commit. After approval for the
+`v$version` ref for the verified source commit. Check the tag run before
+creating a draft. After approval for the
 GitHub release draft, run the same command adding `--create-draft`. The
 script checks the existing remote tag against the package's source commit
 and leaves the draft unpublished. Follow the draft link and verify the tag,
 notes and both assets before separately approving publication. If an
 upload fails partway, inspect the existing draft before retrying. See
 [GitHub CLI release creation](https://cli.github.com/manual/gh_release_create).
+
+## Check the published download
+
+For a stable release the read-only [download check](../.github/workflows/release-check.yml)
+fetches both public files, compares the checksum, inspects the ZIP entries
+and checks the app version, bundled helper, signatures, stapled ticket
+and Gatekeeper assessment. It never runs either downloaded binary. You can
+repeat the same verification locally in a new, empty directory.
+
+```sh
+download_dir="$(mktemp -d)"
+gh release download "v$version" --repo "$repository" --dir "$download_dir" \
+  --pattern "Beckon-$version.zip" --pattern SHA256SUMS
+./swift/Tools/Release/verify "$version" "$download_dir"
+```
+
+Compare the printed digest with the signing Mac's final checksum before
+updating the tap. The [website deployment](../site/README.md#publish)
+reads the latest public release when explicitly started. Check the new
+download link, package and release notes on the deployed page before
+directing users there.
 
 ## Homebrew
 

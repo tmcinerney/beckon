@@ -10,8 +10,9 @@ without enabling any integrations.
 
 ## Build from source
 
-Use Xcode with a Swift 6 toolchain. From the repository root, build an ad
-hoc signed local app and open it paused to inspect the UI without opening HID.
+Use Xcode with a Swift 6 toolchain. CI uses Xcode 27. From the repository
+root, build an ad hoc signed local app and open it paused to inspect
+the UI without opening HID.
 
 ```sh
 app="$(./swift/build-preview)" && open "$app" --args --paused
@@ -377,6 +378,9 @@ initial physical layout. Use an empty `wideCaps` array for separate keys.
 ```
 
 Keep this file private. It contains machine-specific destinations.
+Saving and exporting preferences are local operations. Neither sends the
+file to a server. See the [upgrade guide](../MIGRATING.md) before restoring
+preferences on a different Mac or replacing an older controller.
 A file with only Rex taps keeps the original version 1 `rexBindings`
 list, including the host, session, window, block and program. Other
 gestures and action kinds use `bindings` instead. Beckon rejects files with both
@@ -398,8 +402,8 @@ for each override, including speed and brightness from 0 to 1. Omit
 overrides to use defaults. Color is ignored for rainbow and speed for
 static lights.
 
-Automatic approval, integration choices, imported preset definitions and
-launch preferences stay on this Mac. The backup
+Automatic approval, integration choices, command-line access, imported
+preset definitions and launch preferences stay on this Mac. The backup
 contains saved preferences, including app paths and pane IDs. **Backup →
 Restore to Draft…** previews binding changes. Review the draft and save
 in the new version before reopening an older build. Keep the original

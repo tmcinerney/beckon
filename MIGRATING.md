@@ -35,7 +35,8 @@ the new one.
    ```
 
 5. **Recreate Micro bindings.** Swift reads the layout saved by Input
-   and stores assignments in `~/.config/beckon/pad-layout.json`. It leaves
+   and stores assignments in the [local preferences file](swift/README.md#local-settings-and-rollback).
+   The default is `~/.config/beckon/pad-layout.json`. It leaves
    the Rust TOML, old bindings and Input layout alone. In Input, assign
    a unique API action to each switch you want to use, then quit Input.
    Open Beckon, select the layer, assign a key and test the result.

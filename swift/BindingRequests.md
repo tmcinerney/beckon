@@ -2,6 +2,10 @@
 
 Use the `beckonctl` helper bundled with Beckon on the Mac running the app. Beckon owns discovery, saved bindings and the connection to the pad. The client sends a request to the running app over a local socket. It never starts another service.
 
+The [security guide](../SECURITY.md#permissions-and-data) covers which
+programs can use this access. To review one proposal without enabling the
+socket, [paste a binding request](#review-a-proposal-with-command-line-access-off).
+
 ## Allow command-line access
 
 1. In Beckon, enable the desired provider under **Device → Integrations**. Verify the pad and any existing assignments.

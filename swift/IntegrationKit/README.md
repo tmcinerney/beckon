@@ -1,6 +1,9 @@
 # Add actions to Beckon
 
-Use the smallest option that can describe the behavior.
+Use the smallest option that can describe the behavior. The [app guide](../README.md#optional-integrations-and-presets)
+covers enabling an installed integration. A Swift provider can live in its
+own repository and becomes part of the app when built. A shortcut preset
+is data you can import without recompiling.
 
 | Need | Where to put it |
 | --- | --- |
