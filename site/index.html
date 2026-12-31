@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Beckon is a Mac menu bar app for Creator Micro 2. Bring an app forward from a layer, hold a shortcut or select a terminal session. See when you need Work Louder Input.">
+  <title>Beckon · Creator Micro 2 for macOS</title>
+  <link rel="canonical" href="https://tmcinerney.github.io/beckon/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://tmcinerney.github.io/beckon/">
+  <meta property="og:title" content="Beckon · Creator Micro 2 for macOS">
+  <meta property="og:description" content="Switch to a running Mac app by changing layers on your pad.">
+  <meta property="og:image" content="https://tmcinerney.github.io/beckon/assets/cover.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Beckon showing the Editing layer while the pad stays on Home">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/beckon-icon.png" type="image/png">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap">
+    <a href="#top" class="brand"><img src="assets/beckon-icon.png" alt="" width="32" height="32">beckon</a>
+    <nav aria-label="Main">
+      <a href="#input">Input or Beckon?</a>
+      <a href="#install">Setup</a>
+      <a href="#cli">Command line</a>
+      <a href="https://github.com/tmcinerney/beckon">GitHub</a>
+    </nav>
+  </header>
+  <main id="main" class="wrap">
+    <section class="hero" aria-labelledby="title">
+      <div class="intro">
+        <h1 id="title">Switch apps with a Creator Micro 2</h1>
+        <p>Work Louder’s Input can pick a layer when you change apps. Beckon can also bring an app forward when you change layers.</p>
+        <p>Say you’re in a browser and want to edit a photo. Tap the pad’s layer sensor until you reach <strong>Editing</strong>. Beckon waits for you to stop, then brings your open photo editor forward.</p>
+        <p class="action"><a class="button" href="#install">Set up Beckon</a><a href="#input">Compare with Input</a></p>
+        <p class="requirements">Menu bar app for Apple silicon Macs<br>macOS 13 or later · USB or Bluetooth</p>
+      </div>
+      <figure id="screen" aria-label="Example layouts in Beckon">
+        <a id="zoom" href="assets/view-other-layer.webp" aria-label="Enlarge the app screenshot">
+          <img id="shot" src="assets/view-other-layer.webp" width="1556" height="1152" fetchpriority="high"
+               alt="Beckon shows the Editing layer. The On pad marker is still on Home.">
+        </a>
+        <figcaption>
+          <div class="steps" role="group" aria-label="Example screenshots">
+            <a href="assets/view-other-layer.webp" data-alt="Beckon shows the Editing layer. The On pad marker is still on Home.">
+              <strong>Layers</strong><span>In this example you’re viewing Editing in Beckon. The On pad marker shows the physical pad is still on Home.</span>
+            </a>
+            <a href="assets/frosted-mic-held.webp" data-alt="A wide key lights up red while the shortcut is held.">
+              <strong>Shortcuts</strong><span>Hold a shortcut for as long as you press the key. Here, a wide key sends a dictation shortcut and both halves light up red.</span>
+            </a>
+            <a href="assets/key-light-in-window.webp" data-alt="The inspector sets a solid teal light for key 3 on press.">
+              <strong>Lights</strong><span>Key 3 lights up teal on press. You can turn key feedback on or off separately for Bluetooth and USB.</span>
+            </a>
+            <a href="assets/agent-status.webp" data-alt="Two example terminal sessions on keys 1 and 2. Key 1 has the Focused marker.">
+              <strong>Sessions</strong><span>Two keys point to different terminal sessions in the same app. Key 1 is focused. This example uses the optional Rex integration.</span>
+            </a>
+          </div>
+          <p id="caption" aria-live="polite" hidden></p>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section id="input" aria-labelledby="comparison">
+      <h2 id="comparison">When is Input enough?</h2>
+      <p class="measure">If you just need keyboard shortcuts, macros or a layer that follows the app in front, <a href="https://www.worklouder.cc/setup/creator-micro-2">Work Louder’s Input</a> already covers those. You still use Input to set up the hardware.</p>
+      <table aria-labelledby="comparison">
+        <thead><tr><th scope="col">Task</th><th scope="col">In Input</th><th scope="col">In Beckon</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Layers</th>
+            <td>Link a layer to an app with AppSense.</td>
+            <td>Follow the frontmost app, bring a running app forward from the pad, or do both. Choose how long to wait after the last tap.</td></tr>
+          <tr><th scope="row">Key actions</th>
+            <td>Set up shortcuts, macros, the dial and the joystick. Give each switch you want Beckon to handle its own API action.</td>
+            <td>Choose an action per key and layer. You can limit a shortcut to one app or hold it down until you release the key.</td></tr>
+          <tr><th scope="row">Lighting</th>
+            <td>Save the layer’s backlight and underglow presets.</td>
+            <td>Light a key while it’s held or use its colour to show a session’s status. Keep the pad’s own ring setting if you prefer.</td></tr>
+        </tbody>
+      </table>
+      <p class="measure"><strong>Use one controller at a time.</strong> Beckon reads Input’s saved layout and talks directly to the pad. Quit Input before listening in Beckon. To edit the hardware again, choose <strong>Stop listening</strong> before reopening Input.</p>
+    </section>
+
+    <section id="install" class="columns" aria-labelledby="install-title">
+      <div>
+        <h2 id="install-title">Try one layer</h2>
+        <div id="download">
+          <h3>Build the Swift preview</h3>
+          <p>Use Xcode to build and open the app paused. Swift releases start at 0.12.0. The 0.5.0 download is the older Rust controller.</p>
+          <a class="button" href="https://github.com/tmcinerney/beckon/blob/main/swift/README.md#build-from-source">Build from source</a>
+        </div>
+        <a href="https://github.com/tmcinerney/beckon/blob/main/MIGRATING.md">Upgrading from an earlier version?</a>
+      </div>
+      <div class="setup">
+        <ol>
+          <li>In Input, save your layout. Quit Input and any other app controlling the pad. Leave the app you want to switch to running.</li>
+          <li>Start listening in Beckon. Choose a layer, then <strong>Layer → Edit app link</strong>. Pick the running app and save.</li>
+          <li>In <strong>Device → App switching</strong>, enable <strong>Layer to app</strong> and confirm the layer order. Tap the sensor on the pad to reach that layer, then pause. The default delay is 600 ms.</li>
+        </ol>
+        <details>
+          <summary>Do I need to remap my keys?</summary>
+          <p>Layer switching alone needs no key changes. To assign a key in Beckon, first give that switch a unique API action in Input. Leave ordinary shortcuts alone. The screenshots show example layouts. If your bottom row has separate keys, split the wide cap under Device → Keycaps.</p>
+        </details>
+        <details>
+          <summary>What permissions does Beckon need?</summary>
+          <p>macOS may ask for Input Monitoring. It covers keyboards across the Mac. Beckon filters for the pad’s vendor reports. Sending shortcuts requires separate, broader control of the Mac. You can skip it for layer switching.</p>
+        </details>
+        <details>
+          <summary>Where are my bindings saved?</summary>
+          <p>On this Mac in <code>~/.config/beckon/pad-layout.json</code> or under an absolute <code>XDG_CONFIG_HOME</code>. The backup under Device can contain private session IDs and app paths.</p>
+        </details>
+        <details>
+          <summary>Why can the pad stay dark on Bluetooth?</summary>
+          <p>The layer can change while the lights are asleep. The pad may need a physical press before the lights appear. Check <strong>On pad</strong> in Beckon to see the reported layer.</p>
+        </details>
+      </div>
+    </section>
+
+    <section id="cli" class="columns" aria-labelledby="cli-title">
+      <div>
+        <h2 id="cli-title">Terminal sessions</h2>
+        <p>Working in several sessions in the same app? Bind one key to each. A press selects the session, and its light can show when it needs attention.</p>
+        <p>This is optional. App switching and shortcuts work without a terminal or an agent.</p>
+        <a href="https://github.com/tmcinerney/beckon/blob/main/swift/DesktopIntegrations.md">Supported apps and limits</a>
+      </div>
+      <div>
+        <p>Enable Rex or Orca in <strong>Device → Integrations</strong>, then choose a session under <strong>Key → Assign…</strong>. For command-line access, turn it on and install the agent tools under <strong>Device</strong>.</p>
+        <div class="terminal">
+          <div><span>Preview a binding</span><button class="copy" type="button" hidden>Copy</button></div>
+          <pre><code>beckonctl bind --profile 0 --layer 2 --first-free --here --dry-run</code></pre>
+        </div>
+        <p class="note">Run this in a local Rex pane or Orca terminal. Replace the example numbers with yours from <code>beckonctl status</code>. The preview leaves your bindings unchanged.</p>
+        <p class="note">Access starts off. Enabling it lets programs under your Mac account read agent titles and change agent keys.</p>
+        <a href="https://github.com/tmcinerney/beckon/blob/main/swift/BindingRequests.md">CLI and agent skill guide</a>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a href="https://github.com/tmcinerney/beckon/blob/main/swift/README.md">User guide</a>
+    <a href="https://github.com/tmcinerney/beckon/blob/main/swift/IntegrationKit/README.md">Build an integration</a>
+    <a href="https://github.com/tmcinerney/beckon/blob/main/SECURITY.md">Security</a>
+    <a href="https://github.com/tmcinerney/beckon/blob/main/LICENSE">MIT license</a>
+  </footer>
+  <dialog aria-label="App screenshot">
+    <button type="button" aria-label="Close screenshot">×</button><img alt="">
+  </dialog>
+</body>
+</html>
