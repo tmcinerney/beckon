@@ -98,12 +98,13 @@ done >&2
 run_check command-help "$cli" --help
 grep -q 'beckonctl' "$out/command-help.log"
 run_check agent-tools "$cli" tools status
-[[ "$(/usr/bin/plutil -extract outcome raw "$out/agent-tools.log")" == status ]]
+test "$(/usr/bin/plutil -extract outcome raw "$out/agent-tools.log")" = status
 # Invalid input must be rejected locally before the client opens a socket.
 command_rc=0
 "$cli" bind --layer 1 --key 0 --here --dry-run > "$out/invalid.stdout" 2> "$out/invalid.json" || command_rc=$?
-[[ $command_rc == 2 && ! -s "$out/invalid.stdout" ]]
-[[ "$(/usr/bin/plutil -extract outcome raw "$out/invalid.json")" == error ]]
+test "$command_rc" -eq 2
+test ! -s "$out/invalid.stdout"
+test "$(/usr/bin/plutil -extract outcome raw "$out/invalid.json")" = error
 for file in SKILL.md agents/openai.yaml; do
     cmp "skills/beckon-swift/$file" "$restored/Contents/Resources/skills/beckon-swift/$file"
 done

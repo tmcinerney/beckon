@@ -82,7 +82,7 @@ final class PadSettingsTests: XCTestCase, OffscreenControls {
         reverse.state = .on
         XCTAssertTrue(reverse.sendAction(try XCTUnwrap(reverse.action), to: try XCTUnwrap(reverse.target)))
         try await window.settle()
-        try await window.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: window, monitor: monitor)
         XCTAssertFalse(monitor.editing)
         XCTAssertTrue(monitor.preferences.focusLinkedApplications)
         monitor.openSettings()
@@ -93,7 +93,7 @@ final class PadSettingsTests: XCTestCase, OffscreenControls {
         let options = device.controls(NSSegmentedControl.self).filter { $0.label(forSegment: 0) == "Device" }
         XCTAssertEqual(options.count, 2)
         try await device.pick("25% limit")
-        try await device.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: device, monitor: monitor)
         let saved = try fixture.store.load().preferences
         XCTAssertTrue(saved.focusLinkedApplications)
         XCTAssertFalse(saved.followApplications)
@@ -120,7 +120,7 @@ final class PadSettingsTests: XCTestCase, OffscreenControls {
         let bluetooth = try XCTUnwrap(feedback.first)
         XCTAssertEqual(bluetooth.label(forSegment: bluetooth.selectedSegment), "Off")
         try await sheet.pick("+ Agents")
-        try await sheet.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: sheet, monitor: monitor)
         let saved = try fixture.store.load().preferences
         XCTAssertEqual(saved.bluetoothKeyLighting, .agents)
         XCTAssertEqual(saved.usbKeyLighting, .off)
@@ -157,7 +157,7 @@ final class PadSettingsTests: XCTestCase, OffscreenControls {
         XCTAssertEqual(delay.label(forSegment: delay.selectedSegment), "600 ms")
         try await window.pick("1 s")
         XCTAssertEqual(try fixture.store.load().preferences.layerFocusDelay, .standard)
-        try await window.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: window, monitor: monitor)
         let saved = try fixture.store.load().preferences
         XCTAssertEqual(saved.layerFocusDelay, .relaxed)
         XCTAssertTrue(saved.focusLinkedApplications)
@@ -214,7 +214,7 @@ final class PadSettingsTests: XCTestCase, OffscreenControls {
         defer { window.close() }
         try await window.settle()
         XCTAssertFalse(monitor.following)
-        try await window.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: window, monitor: monitor)
         XCTAssertFalse(monitor.editing)
         XCTAssertTrue(monitor.mappingConfirmed)
         XCTAssertTrue(monitor.following)
@@ -324,7 +324,7 @@ final class PadSettingsTests: XCTestCase, OffscreenControls {
         defer { window.close() }
 
         try await window.pick("Merged")
-        try await window.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: window, monitor: fixture.monitor)
         XCTAssertFalse(fixture.monitor.editing)
         XCTAssertEqual(try fixture.store.load().preferences.caps, [KeyPair(11, 12)])
     }
@@ -356,7 +356,7 @@ final class PadSettingsTests: XCTestCase, OffscreenControls {
         monitor.receive(.activity(1, .layer(PreviewFixture.second), 20, .ready, false))
         XCTAssertTrue(monitor.settingsSaveDecision(draft.value, revision: draft.revision).canSave)
         try await window.settle()
-        try await window.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: window, monitor: monitor)
         XCTAssertFalse(monitor.editing)
         XCTAssertEqual(try fixture.store.load().preferences, draft.value)
     }
@@ -385,7 +385,7 @@ final class PadSettingsTests: XCTestCase, OffscreenControls {
         XCTAssertEqual(try fixture.store.load(), replacement)
 
         try await window.pick("Separate")
-        try await window.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: window, monitor: fixture.monitor)
         XCTAssertFalse(fixture.monitor.editing)
         XCTAssertTrue(try fixture.store.load().preferences.caps.isEmpty)
     }

@@ -52,7 +52,7 @@ final class AppLinkEditorTests: XCTestCase, OffscreenControls {
         XCTAssertEqual(try popup().titleOfSelectedItem, "Input · Rex")
         try await choose("Notes ·")
         try window.captureFixture("Layer-app-link-compact")
-        try await press("Save & Review…", .button, in: window)
+        try await submitSettings(.saveAndReview, in: window, monitor: monitor)
         XCTAssertTrue(monitor.recovery.reviewing)
         try await press("Cancel", .button, in: window)
         let saved = try fixture.base.store.load().preferences
@@ -69,7 +69,7 @@ final class AppLinkEditorTests: XCTestCase, OffscreenControls {
 
         try await press("Edit app link", .button, in: window)
         try await choose("Input ·")
-        try await press("Save & Review…", .button, in: window)
+        try await submitSettings(.saveAndReview, in: window, monitor: monitor)
         XCTAssertTrue(monitor.recovery.reviewing)
         try await press("Cancel", .button, in: window)
         XCTAssertEqual(try fixture.base.store.load().preferences, initial)
@@ -109,7 +109,7 @@ final class AppLinkEditorTests: XCTestCase, OffscreenControls {
         }
         try window.captureFixture("Device-app-switching-wide")
         try await press("I checked this layer order against the pad", .checkBox, in: window)
-        try await press("Save", .button, in: window)
+        try await submitSettings(.save, in: window, monitor: monitor)
         XCTAssertTrue(monitor.mappingConfirmed)
         XCTAssertTrue(fixture.base.feed.selections.isEmpty)
     }
@@ -136,7 +136,7 @@ final class AppLinkEditorTests: XCTestCase, OffscreenControls {
         try await window.pick("Layer")
         try await press("Edit app link", .button, in: window)
         try await choose("Notes ·")
-        try await press("Save & Review…", .button, in: window)
+        try await submitSettings(.saveAndReview, in: window, monitor: monitor)
         XCTAssertTrue(monitor.recovery.reviewing)
         try await press("Cancel", .button, in: window)
         let before = monitor.preferences
@@ -147,7 +147,7 @@ final class AppLinkEditorTests: XCTestCase, OffscreenControls {
         XCTAssertEqual(try fixture.base.store.load().preferences, before)
         try await choose("No app")
         XCTAssertFalse(text(in: window.host).contains { $0.contains("Duplicate links are skipped") })
-        try await press("Save & Review…", .button, in: window)
+        try await submitSettings(.saveAndReview, in: window, monitor: monitor)
         XCTAssertTrue(monitor.recovery.reviewing)
         try await press("Cancel", .button, in: window)
         let saved = try fixture.base.store.load().preferences

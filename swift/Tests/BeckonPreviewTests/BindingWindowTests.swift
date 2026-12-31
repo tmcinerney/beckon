@@ -72,7 +72,7 @@ private final class PreviewDocuments: ActionProvider {
 }
 
 @MainActor
-final class BindingWindowTests: XCTestCase {
+final class BindingWindowTests: XCTestCase, OffscreenControls {
     func testSubmissionFeedbackIsDistinctFromCompletionAndHeldShortcut() {
         let name = "Release review"
         func feedback(_ result: BindingService.Result) -> String? {
@@ -160,7 +160,7 @@ final class BindingWindowTests: XCTestCase {
         try press("Assign \(rex.destinations[0].title)", in: sheet.host)
         try await sheet.settle()
         XCTAssertTrue(monitor.preferences.bindings.isEmpty)
-        try await sheet.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: sheet, monitor: monitor)
         XCTAssertFalse(monitor.editing)
         try press("Cancel", in: sheet.host)
         try await sheet.settle()
@@ -173,7 +173,7 @@ final class BindingWindowTests: XCTestCase {
         XCTAssertEqual(monitor.preferences.bindings.count, 1)
         XCTAssertTrue(rex.focused.isEmpty)
         XCTAssertTrue(documents.opened.isEmpty)
-        try await sheet.keyEquivalent("\r", keyCode: 36)
+        try await submitSettings(.returnKey, in: sheet, monitor: monitor)
         XCTAssertFalse(monitor.editing)
         try press("Cancel", in: sheet.host)
         try await sheet.settle()

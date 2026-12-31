@@ -1,11 +1,31 @@
 import AppKit
+import CreatorMicroMonitor
 import SwiftUI
 import XCTest
+
+enum SettingsSubmission {
+    case save, saveAndReview, returnKey
+}
 
 @MainActor
 protocol OffscreenControls {}
 
 extension OffscreenControls {
+    /// A successful save closes the editor after publishing preferences and requesting any review.
+    /// Keep rejected submissions separate so those tests can assert that the editor stays open.
+    func submitSettings(_ action: SettingsSubmission, in window: OffscreenWindow<some View>,
+                        monitor: PadMonitor, file: StaticString = #filePath, line: UInt = #line) async throws {
+        XCTAssertTrue(monitor.editing, file: file, line: line)
+        switch action {
+        case .save: try await press("Save", .button, in: window)
+        case .saveAndReview: try await press("Save & Review…", .button, in: window)
+        case .returnKey: try await window.keyEquivalent("\r", keyCode: 36)
+        }
+        try await window.waitUntil("the settings editor to close after saving", file: file, line: line) {
+            !monitor.editing && !monitor.settingsBusy
+        }
+    }
+
     func waitForControl(_ label: String, _ role: NSAccessibility.Role,
                         in window: OffscreenWindow<some View>) async throws {
         try await window.waitUntil(label) {
