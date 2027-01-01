@@ -1,0 +1,68 @@
+#!/bin/bash
+# Build a local Swift preview without touching the installed app.
+set -euo pipefail
+identity=-
+distribution=false
+if [[ ${1:-} == --distribution ]]; then
+    distribution=true
+    shift
+fi
+if (( $# )); then
+    if [[ $# != 2 || $1 != --sign || -z ${2:-} ]]; then
+        echo "Usage: ./swift/build-preview [--distribution] [--sign <local signing identity>]" >&2
+        exit 2
+    fi
+    identity="$2"
+fi
+cd "$(dirname "$0")"
+build=(-c release)
+if $distribution; then
+    unset BECKON_CORE_ONLY
+    build+=(--scratch-path "$PWD/.build/preview-distribution"
+        -Xswiftc -gnone -Xcc -g0)
+fi
+./run-swift build "${build[@]}" --product beckon-preview >&2
+./run-swift build "${build[@]}" --product beckonctl >&2
+bin="$(./run-swift build "${build[@]}" --show-bin-path)"
+stage="$(mktemp -d "$PWD/.build/pad-preview.XXXXXX")"
+bundle="$stage/Beckon.app"
+contents="$bundle/Contents"
+skill="$contents/Resources/skills/beckon-swift"
+mkdir -p "$contents/MacOS" "$contents/Helpers" "$skill/agents" "$stage/Pad.iconset"
+install -m 755 "$bin/beckon-preview" "$contents/MacOS/BeckonPreview"
+install -m 755 "$bin/beckonctl" "$contents/Helpers/beckonctl"
+if $distribution; then
+    /usr/bin/xcrun strip -S "$contents/MacOS/BeckonPreview" "$contents/Helpers/beckonctl"
+fi
+install -m 644 skills/beckon-swift/SKILL.md "$skill/"
+install -m 644 skills/beckon-swift/agents/openai.yaml "$skill/agents/"
+install -m 644 ../LICENSE "$contents/Resources/LICENSE"
+cp ThirdParty/Paseo-LICENSE.txt "$contents/Resources/"
+env -u SDKROOT -u DEVELOPER_DIR /usr/bin/xcrun swift Tools/PreviewIcon.swift "$stage/Pad.iconset"
+/usr/bin/iconutil -c icns -o "$contents/Resources/Pad.icns" "$stage/Pad.iconset"
+cat >"$contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleName</key><string>Beckon</string>
+    <key>CFBundleDisplayName</key><string>Beckon</string>
+    <key>CFBundleIdentifier</key><string>sh.trav.beckon.pad-preview</string>
+    <key>CFBundleExecutable</key><string>BeckonPreview</string>
+    <key>CFBundleIconFile</key><string>Pad.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>22</string>
+    <key>CFBundleShortVersionString</key><string>0.12.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict></plist>
+PLIST
+/usr/bin/plutil -lint "$contents/Info.plist" >&2
+# Keep the helper’s identity stable even when the app moves or SwiftPM
+# changes its product name. Local verification needs no timestamp service.
+sign=(--force --sign "$identity" --timestamp=none --options runtime)
+/usr/bin/codesign "${sign[@]}" --identifier sh.trav.beckon.pad-preview.beckonctl "$contents/Helpers/beckonctl"
+/usr/bin/codesign "${sign[@]}" "$bundle"
+/usr/bin/codesign --verify --strict "$contents/Helpers/beckonctl"
+/usr/bin/codesign --verify --deep --strict "$bundle"
+printf '%s\n' "$bundle"

@@ -1,0 +1,62 @@
+#!/bin/bash
+# Prove a minimal app links without optional providers. Then add a separate
+# package to a disposable copy using only the manifest and registration list.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+mkdir -p .build
+out="$(mktemp -d "$PWD/.build/check-integrations.XXXXXX")"
+echo "Logs and screenshots in $out"
+export BECKON_CORE_ONLY=1
+unset BECKON_TEST_INPUT_CACHE BECKON_TEST_REX_DISCOVERY BECKON_TEST_ORCA_DISCOVERY
+strict=(-Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors)
+check() {
+    local label="$1"
+    shift
+    if ! "$@" >"$out/$label.log" 2>&1; then
+        tail -n 35 "$out/$label.log" | cut -c1-500 >&2
+        exit 1
+    fi
+}
+inspected_build() {
+    local root="$1" label="$2" bin
+    local path="$out/$label"
+    check "$label" "$root/run-swift" build --scratch-path "$path" --product beckon-preview "${strict[@]}"
+    bin="$("$root/run-swift" build --scratch-path "$path" --show-bin-path)"
+    /usr/bin/xcrun nm "$bin/beckon-preview" >"$out/$label.symbols"
+    grep -q 'BeckonPreview' "$out/$label.symbols"
+    if grep -Eq 'RexFocus|OrcaFocus|ClaudeFocus|VoiceInkActions' "$out/$label.symbols"; then
+        echo "Unexpected provider linked into $label" >&2
+        exit 1
+    fi
+}
+
+inspected_build "$PWD" core
+if grep -q 'StudioSessions' "$out/core.symbols"; then exit 1; fi
+echo "Verified the core executable without Rex, Orca, Claude, Studio or the previous VoiceInk provider."
+
+host="$out/host"
+mkdir -p "$host" "$out/Examples" "$out/IntegrationKit" "$out/screens"
+cp -R IntegrationKit/Package.swift IntegrationKit/Sources "$out/IntegrationKit/"
+cp -R Examples/StudioSessions "$out/Examples/"
+cp -R Sources Tests run-swift "$host/"
+cp Tools/IntegrationChecks/ExternalProviderTests.swift "$host/Tests/BeckonPreviewTests/"
+sed -e 's|\.package(path: "IntegrationKit")|.package(path: "../IntegrationKit"), .package(path: "../Examples/StudioSessions")|' \
+    -e '/name: "BundledIntegrations", dependencies:/s/\[kit, /[kit, .product(name: "StudioSessions", package: "StudioSessions"), /' \
+    -e '/name: "BeckonPreviewTests", dependencies:/s/\["BeckonPreview", /["BundledIntegrations", "BeckonPreview", /' \
+    Package.swift >"$host/Package.swift"
+registration=Sources/BundledIntegrations/BundledIntegrations.swift
+{
+    echo 'import StudioSessions'
+    sed 's/^        \[\]$/        [StudioSessions.integration]/' "$registration"
+} >"$host/$registration"
+
+inspected_build "$host" demo
+grep -q 'StudioSessions' "$out/demo.symbols"
+check external env BECKON_FIXTURE_IMAGES="$out/screens" "$host/run-swift" test \
+    --scratch-path "$out/demo" "${strict[@]}" --filter ExternalProviderTests
+for test in testThirdPartyAgentUsesTheUsualPickerGestureLightAndActivity testStudioUsesTheSameAgentCommandsWithoutBundledProviders; do
+    grep -q "^Test Case .*ExternalProviderTests.*$test.* passed " "$out/external.log"
+done
+test -s "$out/screens/External-provider.png"
+echo "Verified an external package with the native picker, agent commands, saved lights, a tap and activity."

@@ -1,0 +1,36 @@
+#!/bin/bash
+# Exercise the public verifier with the ad hoc package. A test build must never pass.
+set -euo pipefail
+[[ $# == 1 && $1 = /*-local.zip && -f $1 ]] || { echo "Expected an absolute path from package --check" >&2; exit 1; }
+verify="$(cd "$(dirname "$0")/../swift/Tools/Release" && pwd -P)/verify"
+work="$(mktemp -d -t beckon-download-check)"
+trap '/bin/rm -rf "$work"' EXIT
+cd "$work"
+name="${1##*/}"
+version="${name#Beckon-}"
+version="${version%-local.zip}"
+archive="Beckon-$version.zip"
+
+expect_rejection() {
+    if "$verify" "$version" "$work" > result.log 2>&1 || ! grep -Fq "$1" result.log; then
+        echo "Expected the release verifier to reject this fixture with $1" >&2
+        tail -n 5 result.log >&2
+        exit 1
+    fi
+}
+
+cp "$1" "$archive"
+shasum -a 256 "$archive" > SHA256SUMS
+expect_rejection "Developer ID Application signing is required"
+echo "extra file" > unexpected.txt
+zip -q "$archive" unexpected.txt
+expect_rejection "Release ZIP checksum mismatch"
+shasum -a 256 "$archive" > SHA256SUMS
+expect_rejection "Unexpected release ZIP entry"
+cp "$1" "$archive"
+mkdir Beckon.app
+ln -s ../unexpected.txt Beckon.app/link
+zip -qy "$archive" Beckon.app/link
+shasum -a 256 "$archive" > SHA256SUMS
+expect_rejection "Unexpected link in release ZIP"
+echo "The download verifier rejected the ad hoc signature, stale checksum, extra file and link."

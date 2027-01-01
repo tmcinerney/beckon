@@ -1,0 +1,4 @@
+interface:
+  display_name: "Beckon Swift"
+  short_description: "Check or bind agent sessions to Creator Micro keys"
+  default_prompt: "Use $beckon-swift to check which keys are free and bind this session to the requested key."

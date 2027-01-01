@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "id": "preset.example.writing",
+  "name": "Writing tools",
+  "bundleID": "com.apple.TextEdit",
+  "actions": [
+    {"title": "Find", "shortcut": "⌘F"},
+    {"title": "New document", "shortcut": "⌘N"}
+  ]
+}

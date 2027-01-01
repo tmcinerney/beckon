@@ -1,154 +1,108 @@
 # Beckon
 
-Beckon maps configured controls to agent bindings or keyboard actions, and renders
-agent state and interaction feedback on connected devices. Sources include Rex
-blocks and Herdr panes. Devices include the Creator Micro 2, Glove80 and ordinary
-global keyboard shortcuts. Licensed under the [MIT License](LICENSE).
+Beckon is a Mac menu bar app for the [Creator Micro 2](https://www.worklouder.cc/creator-micro-2).
+Tap the pad’s layer sensor to reach your photo editing shortcuts and Beckon
+brings your open photo editor forward. If you cycle through several layers,
+only the last one gets focus.
 
-## Configuration v3
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/assets/cover-dark.jpg">
+  <img src="site/assets/cover.jpg" alt="Beckon showing an example Editing layer while the physical pad stays on Home">
+</picture>
 
-This is a clean break: v1/v2 configuration is rejected, not silently upgraded.
-There are no implicit devices, source integrations, binding names or themes.
+## Do I need Beckon or Input?
 
-```text
-~/.config/beckon/
-  config.toml               # explicit binding order, sources and themes
-  config.d/
-    creator-micro.toml       # that device's keys, actions and effects together
-    glove80.toml
-    macbook.toml
-  settings.toml             # machine-owned presentation overrides, written via IPC
-~/.local/state/beckon/
-  bindings.json             # agent identities; never configuration
-  surfaces.json             # explicit terminal adoption records
-```
+[Work Louder’s Input](https://www.worklouder.cc/setup/creator-micro-2)
+sets up the hardware. If shortcuts, macros and a layer that follows the
+active app cover your needs, Input is enough.
 
-`beckon init` creates the [root template](templates/config.toml), enabling nothing.
-Copy only the [device templates](templates/) you want, declare their binding ids in
-the root, and configure the sources they reference. Deleting a device file removes
-that device's inputs/output on restart. References do not depend on file ordering.
-`key1` is an example name, not a reserved enum or hardware keycode.
+Use Beckon to switch apps **from the pad**, hold a Mac shortcut until
+you release a key, or select a particular terminal session and see its
+status on a key. App switching and shortcuts work without any optional
+integrations. The layout above is an example. Beckon reads the layout
+you save in Input.
 
-See [the configuration guide](docs/configuration.md) for the schema, grouping,
-validation, action semantics, permissions and upgrade checklist.
+Use one controller at a time. Quit Input before listening in Beckon.
+Choose **Stop listening** in Beckon before opening Input again.
 
-## Typical workflow
+## Install
 
-```sh
-beckon config check                 # offline validation; no device writes
-beckon keys                         # configured addresses, bindings and actions
-beckon daemon                       # normally run by Home Manager as beckond
-beckon bind --pane <id> --key key3   # use a verified pane or block ID
-beckon status
-beckon focus --key key3
-beckon release --key key3            # or --pane <id> [--session <scope>] or --all
-beckon preview --all-states --json   # render inspection; no device writes
-beckon config show                  # daemon's effective typed model over IPC
-beckon config theme status          # daemon writes only settings.toml
-beckon reset --device creator-micro # release held output and clear inferred latch
-```
+You need an Apple silicon Mac with macOS 13 or later and a Creator Micro 2
+connected by USB or Bluetooth.
 
-An omitted `--key` selects the first free configured binding. An already-bound
-agent keeps its key. A requested occupied key is never stolen. Binding ids are
-device-independent; several devices can navigate the same binding.
+**Check the version first.** Swift releases start at **0.12.0**. If
+[Releases](https://github.com/tmcinerney/beckon/releases) only lists
+0.5.0, that download is the older Rust controller. You can
+[build from source](swift/README.md#build-from-source) while you wait.
 
-Bind and pane-based release require a nonblank `--pane`. Add `--session` to
-narrow the search across configured sources. Every configured source must return
-its pane list to establish uniqueness; if sources share a pane ID in the same
-session, Beckon reports the ambiguity rather than choosing. Inherited variables
-such as `HERDR_PANE_ID`, `REX_SESSION` and `REX_BLOCK` do not select the target.
-Use a matching CLI and daemon: older daemons may treat a session-qualified request
-without a source as Herdr-only.
+For an upgrade, read the [migration guide](MIGRATING.md) before removing
+anything. Keep a private copy of your settings and stop the old controller.
 
-Rex registration is block-level: use `beckon bind --pane <block-id> --session
-<session-id>` for a verified block. `activate` and `focus` are direct argv
-commands, not shell strings; `$BECKON_AGENT_SOURCE`, `$BECKON_AGENT_SCOPE`,
-`$BECKON_AGENT_ID`, `$BECKON_AGENT_STATE` and `$BECKON_AGENT_TITLE` are substituted.
-`${HOME}`/`~/` work in configured command paths, including the executable.
-For multiple Rex clients/windows, use a host-owned focus script that selects the
-client/session before its block; focusing a block alone need not display its session.
+- **Direct download** — choose a signed Swift release, check the ZIP
+  against the accompanying `SHA256SUMS`, then move `Beckon.app` to Applications.
+- **Homebrew** — run `brew info --cask tmcinerney/tap/beckon`. Once the
+  cask shows 0.12.0 or later, use `brew install --cask tmcinerney/tap/beckon`
+  for a new installation.
 
-Herdr is enabled only by `[herdr] enabled = true`. Its `sessions = "auto"` scans
-reachable default/named sessions; a named array restricts it. Binding identity is
-source + scope + id. Unobserved scopes keep dormant bindings. Herdr's `fkey` token
-is a presentation mirror, not the authoritative ledger.
+## Try app switching
 
-For adopted Ghostty windows/tabs, see [terminal surface control](docs/terminal-backend-architecture.md):
-`beckon terminals`, `beckon adopt --session NAME --terminal HANDLE`, and
-`beckon forget --session NAME`. The global focus helper and adopted Ghostty path
-apply to Herdr; other sources use their own configured activate/focus commands.
+1. Save your layout in Input. Quit Input and any other app controlling
+   the pad. Leave the app you want to switch to running.
+2. Start listening in Beckon. If macOS asks for Input Monitoring, review
+   the [permission scope](SECURITY.md#permissions-and-data).
+3. Choose a layer and use **Layer → Edit app link** to select the running
+   app. Save. Under **Device → App switching**, enable **Layer to app**
+   and confirm the layer order.
+4. Use the physical pad to reach that layer. Beckon waits 600 ms after
+   the last tap by default. Browsing in the editor leaves the pad and
+   foreground app alone. **On pad** marks the actual layer.
 
-## Creator Micro 2
+## Assign a key
 
-The adapter owns layer tracking and firmware addresses. Core never interprets
-`AG16` or a layer number. A keymap cell carrying an AG code can be used for
-navigation, a generic chord action, or grouped feedback—not just vendor agent use.
+Give each switch you want Beckon to handle a unique API action in Input.
+Keep your other shortcuts and macros. In Beckon, select a layer and a
+key, choose **Assign…** and save. A key marked **Managed by Input**
+keeps its Input assignment.
 
-The template joins bottom-left and bottom-centre explicitly: either key operates
-one action; rolling between them does not re-trigger it. Held feedback is solid
-red, inferred tap-toggle feedback breathes red, and idle returns to base rendering.
-Bottom-right remains a normal `KC_ENT` key in the device keymap.
+- **Shortcuts** can target a specific foreground app or mirror a held
+  shortcut across the Mac. Check the [shortcut behaviour](swift/README.md#global-shortcuts-and-dictation)
+  and the receiving app’s settings before trying it.
+- **Lights** can respond to a press or follow session status. Set up
+  each connection in **Device → Lighting and power**, then choose a colour
+  and effect under **Key light**. A sleeping Bluetooth pad can stay dark
+  until touched.
+- **Sessions** are optional. Enable a provider under **Device → Integrations**.
+  Choose the target on the key, or [bind it from a terminal](swift/BindingRequests.md).
+  See the [desktop integrations](swift/DesktopIntegrations.md) and
+  [remote Rex guide](swift/RemoteRex.md) for supported targets.
 
-```sh
-# Direct device diagnostics require beckond to be stopped (one HID reader/writer).
-beckon creator-micro get keymap.json ./keymap.json
-beckon creator-micro check           # check configured addresses against the keymap
-beckon creator-micro verify keymap.json ./keymap.json
-beckon creator-micro put keymap.json ./keymap.json
-beckon creator-micro listen          # raw ordered notifications, including layers
-```
+## Where settings live
 
-Keep the keymap versioned outside Input and verify readback after every write.
-Input's next save can overwrite it. Merely accepting a write does not prove an id
-is addressable. [Hardware findings](docs/creator-micro-2-hardware.md) separate
-measured behaviour from unknowns. USB is verified; Bluetooth RPC/lighting is not.
+Beckon saves key assignments, lighting and layout preferences on this Mac in
+[`~/.config/beckon/pad-layout.json`](swift/README.md#local-settings-and-rollback)
+or under an absolute `XDG_CONFIG_HOME`. Back up your settings privately
+from **Device → Backup**. The file can identify apps, computers and
+sessions. Beckon never commits it to a repository or syncs it between Macs.
+The pad’s hardware mapping stays in Input.
 
-## Glove80 and MacBook
+## Develop
 
-The Glove80 template keeps F16–F20 and Shift+F16–F20 as input, plus its existing
-ten-position wired status protocol. MacBook uses ordinary F1–F10 (hold Fn/Globe
-if macOS sends media keys). Both are configuration mappings, not core binding names.
-Global shortcuts cannot distinguish which physical keyboard emitted a shortcut.
-The wider Glove80 firmware/design review is deferred; no firmware changes are
-required by this host-side configuration work.
+- [App guide and troubleshooting](swift/README.md)
+- [Simulator and hardware checks](swift/DEVICE-CHECKS.md)
+- [Add a shortcut preset or Swift integration](swift/IntegrationKit/README.md)
+- [Run the website and its browser tests](site/README.md)
+- [Build, sign and verify a release](swift/RELEASING.md)
+- [Contribute a change](CONTRIBUTING.md) or [report a security issue privately](SECURITY.md)
 
-Glove80 transport diagnostics remain `beckon hid list`, `probe`, `send` and
-`send-malformed --confirm`. They target only its vendor status endpoint, not the
-ordinary keyboard interface. Coordinate diagnostic writers with the daemon.
-
-External displays use the [version 2 NDJSON protocol](docs/display-plugin-protocol.md),
-with a [minimal logging example](examples/display-plugin-log.py).
-
-## Nix / Home Manager
-
-```nix
-programs.beckon = {
-  enable = true;
-  settings = builtins.fromTOML (builtins.readFile ./beckon/config.toml);
-  devices = {
-    creator-micro = builtins.fromTOML (builtins.readFile ./beckon/creator-micro.toml);
-    macbook = builtins.fromTOML (builtins.readFile ./beckon/macbook.toml);
-  };
-};
-services.beckond.enable = true;
-```
-
-The supplied TOML must be complete and validated. Empty `settings` leaves the root
-unmanaged; empty `devices` installs none. The mutable UI preferences stay separate.
-Upgrade the binary, structural config and existing binding names together—do not
-install v3 configuration while an older launchd service still owns the device.
-
-## Development
+Run the checks from the repository root with Xcode 27 selected.
+If you use devenv, `devenv shell` enables the Swift manifest check and
+provides Lua for the optional Rex script fixtures.
 
 ```sh
-nix develop --command cargo test --all-targets
-nix develop --command cargo clippy --all-targets -- -D warnings
-nix develop --command cargo fmt --all --check
-nix build
+./swift/check-pad
+./swift/check-preview
+./swift/check-integrations
 ```
 
-`devenv shell -- ...` is also available. Tests use fake emitters and pure render
-plans; they do not synthesize real keystrokes or claim hardware validation.
-`BECKON_LOG=debug` enables detailed daemon tracing. macOS Home Manager logs live in
-`~/Library/Logs/beckon/`; permissions must belong to the actual running binary,
-not merely the terminal that launched an earlier probe.
+Beckon is [MIT licensed](LICENSE). The bundle includes the
+[Creator Micro report parser’s license](swift/ThirdParty/Paseo-LICENSE.txt).

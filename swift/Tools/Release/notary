@@ -1,0 +1,59 @@
+#!/bin/bash
+# Submit a verified ZIP using a local Keychain profile, independent of the source checkout.
+set -euo pipefail
+umask 077
+unset DEVELOPER_DIR SDKROOT
+source "$(dirname "$0")/common.sh"
+
+usage() {
+    fail "Usage: $0 --check <signed ZIP> <sha256>
+       $0 --submit <signed ZIP> <sha256> <notarytool Keychain profile>
+       $0 --resume <signed ZIP> <sha256> <notarytool Keychain profile> <submission ID>"
+}
+
+case "${1:-}" in
+    --check) [[ $# == 3 ]] || usage ;;
+    --submit) [[ $# == 4 && -n $4 ]] || usage ;;
+    --resume) [[ $# == 5 && -n $4 ]] && valid_submission_id "$5" || usage ;;
+    *) usage ;;
+esac
+[[ -f "$2" ]] || fail "Provide the signed submission ZIP."
+digest="$3"
+
+if [[ $1 == --check ]]; then
+    verify_sha256 "$2" "$digest"
+    verify_archive_paths "$2"
+    printf '%s\n' "Submission ZIP checksum and path checks passed."
+    exit 0
+fi
+
+profile="$4"
+transfer_dir="$(cd -- "$(dirname -- "$2")" && pwd -P)"
+out="$(mktemp -d "$transfer_dir/beckon-notary.XXXXXX")"
+echo "Notary work and logs in $out" >&2
+# Snapshot the archive so later changes to the transport copy cannot affect submission.
+submission="$out/notary-submission.zip"
+/bin/cat < "$2" > "$submission"
+verify_sha256 "$submission" "$digest"
+verify_archive_paths "$submission"
+
+receipt="$out/notary-submission.json"
+if [[ $1 == --submit ]]; then
+    /usr/bin/xcrun notarytool submit "$submission" --keychain-profile "$profile" --output-format json > "$receipt"
+    submission_id="$(plist_value id "$receipt")"
+    valid_submission_id "$submission_id" || fail "Unexpected submission ID in $receipt."
+else
+    submission_id="$5"
+fi
+
+echo "Waiting for notary submission $submission_id" >&2
+result="$out/notary-result.json"
+if ! /usr/bin/xcrun notarytool wait "$submission_id" --keychain-profile "$profile" \
+    --timeout 30m --output-format json > "$result"; then
+    fail "Wait did not complete. Use --resume with submission ID $submission_id."
+fi
+log="$out/notary-log.json"
+/usr/bin/xcrun notarytool log "$submission_id" --keychain-profile "$profile" "$log" >&2
+[[ "$(plist_value status "$result")" == Accepted ]] || fail "Apple did not accept this submission. Review $log."
+verify_notary_log "$log" "$digest" "$submission_id"
+printf '%s\n' "$log"

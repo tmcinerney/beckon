@@ -1,0 +1,10 @@
+#!/bin/bash
+# Check the two release assets without running downloaded code.
+set -euo pipefail
+umask 077
+unset DEVELOPER_DIR SDKROOT
+source "$(dirname "$0")/common.sh"
+[[ $# == 2 ]] || fail "Usage: $0 <version> <directory containing the ZIP and SHA256SUMS>"
+scratch="$(mktemp -d -t beckon-verify)"
+trap '/bin/rm -rf "$scratch"' EXIT
+verify_release_files "$2" "$1" "$scratch"

@@ -1,0 +1,14 @@
+#!/bin/bash
+# Exercise the same standalone Rex contracts as the development shell.
+set -euo pipefail
+root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/beckon-lua.XXXXXXXX")"
+cd "$root"
+version=5.3.6
+digest=fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60
+curl --proto '=https' -fsS --retry 3 "https://www.lua.org/ftp/lua-$version.tar.gz" -o lua.tar.gz
+printf '%s  lua.tar.gz\n' "$digest" | shasum -a 256 -c - >&2
+tar -xzf lua.tar.gz
+make -s -C "lua-$version" generic >&2
+lua="$root/lua-$version/src/lua"
+"$lua" -v >&2
+printf '%s\n' "$lua"

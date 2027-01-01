@@ -1,0 +1,42 @@
+name: Swift macOS
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Swift app and CLI
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Check the release tag against the app version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's|.*<key>CFBundleShortVersionString</key><string>\([^<]*\)</string>.*|\1|p' swift/build-preview)
+          test -n "$version"
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Build verified Lua for the Rex fixtures
+        run: |
+          lua=$(./scripts/ci-lua)
+          echo "BECKON_TEST_LUA=$lua" >> "$GITHUB_ENV"
+      - name: Exercise Swift app and CLI
+        run: ./swift/check-preview
+      - name: Check the core build and an external integration
+        run: ./swift/check-integrations
+      - name: Check distribution packaging and download validation
+        run: |
+          archive=$(./swift/Tools/Release/package --check)
+          ./scripts/check-download "$archive"
